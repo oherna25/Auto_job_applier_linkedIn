@@ -144,6 +144,24 @@ Note: Will be treated as False if `run_in_background = True`
 overwrite_previous_answers = False # True or False, Note: True or False are case-sensitive
 
 
+# Your answers to employers' own screening questions ("Are you 18 or older?", "Can you
+# commute to this location?", "Highest level of education?").
+# Each key is a phrase the bot looks for in the question, as whole words and ignoring case.
+# The first key that matches wins, and this table is checked before every built-in rule, so
+# put specific phrases before general ones and keep phrases specific.
+# The value is your answer: typed as-is into a text box, or matched to the closest option
+# of a Yes/No or dropdown question (whole words, never a guess).
+# A question that matches nothing here is left unanswered and the job is skipped.
+# Checkboxes are never ticked from this table: consents and attestations are yours to make.
+# Example:
+#   screening_answers = {
+#       "18 years of age": "Yes",
+#       "commuting": "Yes",
+#       "highest level of education": "Bachelor's Degree",
+#   }
+screening_answers = {}
+
+
 
 
 

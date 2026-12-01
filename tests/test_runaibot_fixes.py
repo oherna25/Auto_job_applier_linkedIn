@@ -634,3 +634,337 @@ def test_blacklist_can_reject_from_the_dom_text_fallback(bot, monkeypatch):
 
     with pytest.raises(ValueError, match="Crossover"):
         bot.check_blacklist(set(), "1", "Acme", set())
+# ------------- N: a results page that never loads is not a closed browser ----------
+class _FakeDriver:
+    '''Records page loads; saves "screenshots" and serves page source for capture_page.'''
+    current_url = "https://www.linkedin.com/jobs/search/?keywords=x"
+    page_source = "<html>the page</html>"
+
+    def __init__(self):
+        self.visited = []
+
+    def get(self, url):
+        self.visited.append(url)
+
+    def save_screenshot(self, path):
+        open(path, "wb").close()
+
+
+def test_listings_timeout_moves_on_to_the_next_search_term(bot, monkeypatch):
+    '''TimeoutException is a WebDriverException, so it used to end the whole run as "browser closed".'''
+    from selenium.common.exceptions import TimeoutException
+
+    class TimingOutWait:
+        def until(self, condition):
+            raise TimeoutException()
+
+    driver = _FakeDriver()
+    captured = []
+    monkeypatch.setattr(bot, "driver", driver)
+    monkeypatch.setattr(bot, "wait", TimingOutWait())
+    monkeypatch.setattr(bot, "apply_filters", lambda: None)
+    monkeypatch.setattr(bot, "get_applied_job_ids", lambda: set())
+    monkeypatch.setattr(bot, "capture_page", captured.append)
+    monkeypatch.setattr(bot, "randomize_search_order", False)
+    monkeypatch.setattr(bot, "print_lg", lambda *a, **k: None)
+
+    bot.apply_to_jobs(["Help Desk", "IT Support"])     # used to raise out of the run
+
+    assert len(driver.visited) == 2
+    assert captured == ["No job listings - Help Desk", "No job listings - IT Support"]
+
+
+def test_capture_page_saves_screenshot_and_html(bot, monkeypatch, tmp_path):
+    (tmp_path / "screenshots").mkdir()
+    monkeypatch.setattr(bot, "driver", _FakeDriver())
+    monkeypatch.setattr(bot, "logs_folder_path", str(tmp_path))
+    monkeypatch.setattr(bot, "print_lg", lambda *a, **k: None)
+
+    base = bot.capture_page("No job listings - C/C++ Dev")
+
+    assert "/" not in base                                   # a search term can't break the path
+    saved = sorted(p.name for p in (tmp_path / "screenshots").iterdir())
+    assert saved == [base + ".html", base + ".png"]
+    assert (tmp_path / "screenshots" / (base + ".html")).read_text(encoding="utf-8") == "<html>the page</html>"
+
+
+def test_capture_page_failure_never_raises(bot, monkeypatch):
+    class BrokenDriver:
+        def save_screenshot(self, path):
+            raise OSError("disk full")
+
+    monkeypatch.setattr(bot, "driver", BrokenDriver())
+    assert bot.capture_page("anything") == "Not Available"
+
+
+# ---------- O: React description is found by its heading and read in full ---------
+def test_description_found_by_heading_and_read_past_the_more_clip(bot, monkeypatch):
+    '''The AboutTheJob componentkey became a UUID; and .text drops what "... more" clips.'''
+    full = "About the job\nRequirements\nActive Secret clearance required"
+
+    class Pane:
+        text = "About the job\nRequirements\n… more"      # what Selenium's .text sees
+
+    class Driver:
+        def find_elements(self, by, xpath):
+            return [Pane()] if xpath == bot.ABOUT_THE_JOB_XPATH else []
+
+        def execute_script(self, script, element):
+            assert "innerText" in script
+            return full
+
+    monkeypatch.setattr(bot, "driver", Driver())
+
+    assert bot.JOB_DESCRIPTION_XPATHS[0] == bot.ABOUT_THE_JOB_XPATH
+    assert "About the job" in bot.ABOUT_THE_JOB_XPATH
+    text = bot.find_job_description_text()
+    assert text == full
+    assert bot.find_bad_word(text, bot.clearance_terms)      # the filter can see it
+
+
+# -------- P: the apply button is never taken from outside this job's top card -------
+def test_apply_button_is_not_searched_page_wide(bot, monkeypatch):
+    '''A page-wide match can be ANOTHER job's Easy Apply in the results list.'''
+    class Button:
+        def is_displayed(self):
+            return True
+
+    class Scope:
+        def __init__(self, has_button):
+            self.has_button = has_button
+
+        def find_element(self, by, xpath):
+            if self.has_button:
+                return Button()
+            raise NoSuchElementException(xpath)
+
+    monkeypatch.setattr(bot, "driver", Scope(has_button=True))     # results list has one
+    monkeypatch.setattr(bot, "_open_dialogs", lambda: [])
+
+    monkeypatch.setattr(bot, "get_jobs_top_card", lambda: None)
+    assert bot.find_apply_button(bot.apply_button_xpath) is None
+
+    assert bot.find_apply_button(bot.apply_button_xpath, Scope(has_button=False)) is None
+    assert bot.find_apply_button(bot.apply_button_xpath, Scope(has_button=True)) is not None
+
+
+# ------- Q: easy_apply_only always skips, even with no pagination (React page) -------
+def test_non_easy_apply_job_is_skipped_without_pagination(bot, monkeypatch):
+    '''No pagination used to fall through to the external-apply click and log a failure.'''
+    monkeypatch.setattr(bot, "easy_apply_only", True)
+    monkeypatch.setattr(bot, "print_lg", lambda *a, **k: None)
+    monkeypatch.setattr(bot, "log_apply_controls", lambda: None)
+    monkeypatch.setattr(bot, "skip_count", 0)
+    monkeypatch.setattr(bot, "failed_count", 0)
+    monkeypatch.setattr(bot, "find_apply_button", lambda *a, **k: pytest.fail("must not look for an apply button"))
+
+    class NoLimitBanner:
+        def find_element(self, by, value):
+            raise NoSuchElementException(value)
+
+    monkeypatch.setattr(bot, "driver", NoLimitBanner())
+
+    skip, link, tabs = bot.external_apply(None, "1", "link", "resume", None, "Easy Applied", "shot")
+
+    assert skip is True
+    assert bot.skip_count == 1
+    assert bot.failed_count == 0
+
+
+def test_react_details_pane_is_a_top_card_that_excludes_the_results_list(bot):
+    xpath = bot.JOB_DETAILS_PANE_XPATH
+    assert bot.TOP_CARD_XPATHS[-1] == xpath                  # last: older layouts win first
+    assert "About the job" in xpath
+    assert "job-card-component-ref-" in xpath and "data-occludable-job-id" in xpath
+
+
+# ----------------- R: Easy Apply filter rides in the search URL -------------------
+def test_search_url_carries_easy_apply_filter(bot, monkeypatch):
+    monkeypatch.setattr(bot, "easy_apply_only", True)
+    assert bot.search_url("C# Help Desk") == "https://www.linkedin.com/jobs/search/?keywords=C%23+Help+Desk&f_AL=true"
+    monkeypatch.setattr(bot, "easy_apply_only", False)
+    assert "f_AL" not in bot.search_url("Help Desk")
+
+
+# ------- S: the SDUI dialog renders its page late; wait for a step button -------
+def test_wait_for_form_step_waits_for_a_late_next_button(bot, monkeypatch):
+    '''Looking once missed a Next button that rendered a moment later; the job was abandoned.'''
+    class Button:
+        def is_displayed(self):
+            return True
+
+    class LateModal:
+        calls = 0
+        def find_elements(self, by, xpath):
+            LateModal.calls += 1
+            return [Button()] if LateModal.calls > 3 and xpath == bot.next_button_xpath else []
+
+    monkeypatch.setattr(bot, "driver", object())
+    assert bot.wait_for_form_step(LateModal(), timeout=3) is True
+
+
+def test_wait_for_form_step_gives_up_when_no_step_button_appears(bot, monkeypatch):
+    class EmptyModal:
+        def find_elements(self, by, xpath):
+            return []
+
+    monkeypatch.setattr(bot, "driver", object())
+    assert bot.wait_for_form_step(EmptyModal(), timeout=0.6) is False
+
+
+# ---------------- T: resume upload on the SDUI form (no name="file") ----------------
+class _FileInput:
+    def __init__(self, context, modal, shows_name=True):
+        self.context, self.modal, self.shows_name, self.sent = context, modal, shows_name, []
+
+    def send_keys(self, path):
+        self.sent.append(path)
+        if self.shows_name:
+            self.modal.text += "\nresume.pdf"
+
+
+class _ResumeModal:
+    def __init__(self, text=""):
+        self.text, self.inputs = text, []
+
+    def find_elements(self, by, xpath):
+        return self.inputs if xpath == ".//input[@type='file']" else []
+
+
+@pytest.fixture
+def resume_env(bot, monkeypatch):
+    captured = []
+    monkeypatch.setattr(bot, "driver", types.SimpleNamespace(execute_script=lambda js, el: el.context))
+    monkeypatch.setattr(bot, "print_lg", lambda *a, **k: None)
+    monkeypatch.setattr(bot, "capture_page", captured.append)
+    monkeypatch.setattr(bot, "resume_step_captured", False)
+    return captured
+
+
+def test_resume_is_uploaded_through_an_unnamed_file_input(bot, resume_env):
+    modal = _ResumeModal("Resume\nUpload resume")
+    upload = _FileInput("Resume Upload resume", modal)
+    modal.inputs = [upload]
+
+    uploaded, shown = bot.upload_resume(modal, "all resumes/default/resume.pdf")
+
+    assert uploaded is True and shown == "resume.pdf"
+    assert upload.sent and upload.sent[0].endswith("resume.pdf")
+
+
+def test_cover_letter_input_is_never_given_the_resume(bot, resume_env):
+    modal = _ResumeModal("Cover letter\nUpload")
+    cover = _FileInput("Cover letter Upload", modal)
+    modal.inputs = [cover]
+
+    uploaded, shown = bot.upload_resume(modal, "all resumes/default/resume.pdf")
+
+    assert cover.sent == []
+    assert (uploaded, shown) == (False, "Previous resume")
+
+
+def test_upload_that_linkedin_never_shows_is_not_reported_as_uploaded(bot, resume_env, monkeypatch):
+    class InstantWait:
+        def __init__(self, driver, timeout): pass
+        def until(self, condition):
+            if not condition(None): raise bot.TimeoutException()
+    monkeypatch.setattr(bot, "WebDriverWait", InstantWait)
+    modal = _ResumeModal("Resume")
+    modal.inputs = [_FileInput("Resume", modal, shows_name=False)]
+
+    assert bot.upload_resume(modal, "all resumes/default/resume.pdf") == (False, "Previous resume")
+
+
+def test_resume_step_without_an_input_is_captured_once(bot, resume_env):
+    modal = _ResumeModal("Select or upload a resume in DOC, DOCX, or PDF format")
+
+    bot.upload_resume(modal, "resume.pdf")
+    bot.upload_resume(modal, "resume.pdf")
+
+    assert resume_env == ["Resume step, upload not found"]
+
+
+def test_an_older_resume_with_a_similar_name_does_not_count_as_the_upload(bot, resume_env, monkeypatch):
+    '''"tech_support_resume.pdf" was already attached; it contains "resume.pdf" as a substring.'''
+    class InstantWait:
+        def __init__(self, driver, timeout): pass
+        def until(self, condition):
+            if not condition(None): raise bot.TimeoutException()
+    monkeypatch.setattr(bot, "WebDriverWait", InstantWait)
+    modal = _ResumeModal("Resume\ntech_support_resume.pdf")
+    modal.inputs = [_FileInput("Resume", modal, shows_name=False)]
+
+    assert bot.upload_resume(modal, "all resumes/default/resume.pdf") == (False, "Previous resume")
+
+
+# ------- U: SDUI resume step = radios of resumes already on LinkedIn, no file input -------
+STORED_RESUMES = ".//fieldset[@role='radiogroup']//input[@type='radio' and @aria-label]"
+
+
+class _StoredResume:
+    def __init__(self, name, rid, selected=False):
+        self.name, self.id, self.selected = name, rid, selected
+
+    def get_attribute(self, attr):
+        return {"aria-label": self.name, "id": self.id}.get(attr)
+
+    def is_selected(self):
+        return self.selected
+
+
+class _RadioLabel:
+    def __init__(self, radio):
+        self.radio, self.clicks = radio, 0
+
+    def click(self):
+        self.clicks += 1
+        self.radio.selected = True
+
+
+class _ResumeStep(_ResumeModal):
+    '''A resume step: stored resumes as radios, an "Upload resume" button, no file input.'''
+    def __init__(self, radios, text="Resume*\nSelect or upload a resume\nUpload resume"):
+        super().__init__(text)
+        self.radios = radios
+        self.labels = {f'.//label[@for="{r.id}"]': _RadioLabel(r) for r in radios}
+
+    def find_elements(self, by, xpath):
+        if xpath == STORED_RESUMES:
+            return self.radios
+        if xpath in self.labels:
+            return [self.labels[xpath]]
+        return super().find_elements(by, xpath)
+
+    def find_element(self, by, xpath):
+        found = self.find_elements(by, xpath)
+        if not found:
+            raise NoSuchElementException(xpath)
+        return found[0]
+
+
+def test_configured_resume_is_selected_from_the_stored_list(bot, resume_env):
+    old = _StoredResume("tech_support_resume.pdf", "r1", selected=True)
+    mine = _StoredResume("resume.pdf", "r2")
+    step = _ResumeStep([old, mine])
+
+    assert bot.upload_resume(step, "all resumes/default/resume.pdf") == (True, "resume.pdf")
+    assert mine.selected and step.labels['.//label[@for="r2"]'].clicks == 1
+
+
+def test_missing_stored_resume_keeps_linkedins_choice_and_says_so(bot, resume_env):
+    old = _StoredResume("tech_support_resume.pdf", "r1", selected=True)
+    step = _ResumeStep([old])
+
+    assert bot.upload_resume(step, "all resumes/default/resume.pdf") == (False, "Previous resume")
+    assert old.selected and all(label.clicks == 0 for label in step.labels.values())
+
+
+def test_yes_no_radio_groups_are_not_mistaken_for_the_resume_list(bot, resume_env):
+    '''A questions page has radio groups too; it must not block the file-input upload.'''
+    question = _StoredResume("Are you 18 years of age or older?", "q1")
+    step = _ResumeStep([question], text="Resume")
+    upload = _FileInput("Resume", step)
+    step.inputs = [upload]
+
+    assert bot.upload_resume(step, "all resumes/default/resume.pdf") == (True, "resume.pdf")
+    assert upload.sent

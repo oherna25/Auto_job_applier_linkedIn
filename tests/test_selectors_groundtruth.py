@@ -423,3 +423,34 @@ def test_radio_and_textarea_handling_is_left_alone(sources, modal):
     src = sources["runAiBot.py"]
     assert "data-test-form-builder-radio-button-form-component" in src
     assert ".//textarea" in src
+
+
+# ---------------------------------------------------------------------------------------
+# SDUI EASY APPLY DIALOG  (08_easy_apply_sdui_form.html, captured 2026-12-01)
+# ---------------------------------------------------------------------------------------
+
+@pytest.fixture(scope="module")
+def sdui():
+    return parse("08_easy_apply_sdui_form.html")
+
+
+def test_sdui_fields_carry_the_componentkey_prefix_the_reader_uses(bot, sdui):
+    assert "starts-with(@componentkey,'easyApplyFieldFocus_')" in bot.SDUI_FIELD_XPATH
+    fields = find(sdui, key=lambda n: (n.attr("componentkey") or "").startswith("easyApplyFieldFocus_"))
+    assert len(fields) == 4
+
+
+def test_sdui_controls_have_aria_labels_and_radio_option_text(sdui):
+    inputs = find(sdui, "input")
+    assert inputs and all(n.attr("aria-label") for n in inputs)
+    radios = [n for n in inputs if n.attr("type") == "radio"]
+    assert len(radios) == 4
+    for radio in radios:
+        assert find(sdui, "label", f=attr("for", radio.attr("id")))         # the click target
+        row = radio.parent.parent                                           # the option row
+        assert len([n for n in row.walk() if n.tag == "input"]) == 1
+        assert [p.text() for p in row.walk() if p.tag == "p"] in (["Yes"], ["No"])
+
+
+def test_sdui_fixture_has_none_of_the_classic_hooks(sdui):
+    assert not find(sdui, k=attr("data-test-form-element"))

@@ -135,6 +135,9 @@ stop_before_submit = globals().get("stop_before_submit", False)
 # working instead of dying with a NameError on the first Easy Apply dropdown.
 legally_authorized = globals().get("legally_authorized", "Yes")
 
+# The user's own answers to employer screening questions. Same defensive read.
+screening_answers = globals().get("screening_answers", {})
+
 #>
 
 
@@ -262,6 +265,16 @@ def set_search_location() -> None:
             logger.warning("Failed to update search location, continuing with default location! %s", e)
 
 
+def search_url(search_term: str) -> str:
+    '''
+    The job search URL. `f_AL=true` is LinkedIn's own Easy Apply filter: on the 2026 React
+    search page the "Easy Apply" toggle can't be clicked, so it goes in the URL instead.
+    '''
+    query = {"keywords": search_term}
+    if easy_apply_only: query["f_AL"] = "true"
+    return "https://www.linkedin.com/jobs/search/?" + urlencode(query)
+
+
 def recommended_filter_wait(gap: int) -> int:
     '''Pause between filter sections; only skipped when the user asked for no click gap at all.'''
     return 0 if gap < 1 else 1
@@ -346,6 +359,7 @@ def apply_filters() -> None:
 
     except Exception as e:
         logger.warning("Setting the preferences failed!")
+        capture_page("Filters failed")
         pyautogui.confirm(f"Faced error while applying filters. Please make sure correct filters are selected, click on show results and click on any button of this dialog, I know it sucks. Can't turn off Pause after search when error occurs! ERROR: {e}", ["Doesn't look good, but Continue XD", "Look's good, Continue"])
         # print_lg(e)
 
@@ -433,7 +447,12 @@ JOB_LOCATION_XPATHS = (
 
 # Detail-pane anchors. `#job-details` and the componentkey are LinkedIn's own stable
 # hooks; the classes after them cover the older Ember render.
+# Since late 2026 the description's componentkey is a random UUID; the "About the job"
+# heading is the anchor that survived, so the container is found from the heading.
+ABOUT_THE_JOB_XPATH = "//h2[normalize-space()='About the job']/ancestor::*[@componentkey][1]"
+
 JOB_DETAIL_READY_XPATHS = (
+    ABOUT_THE_JOB_XPATH,
     "//*[@id='job-details']",
     "//*[contains(@class,'jobs-description__content')]",
     "//*[contains(@class,'jobs-box__html-content')]",
@@ -444,6 +463,7 @@ JOB_DETAIL_READY_XPATHS = (
 )
 
 JOB_DESCRIPTION_XPATHS = (
+    ABOUT_THE_JOB_XPATH,
     "//*[@id='job-details']",
     "//*[starts-with(@componentkey,'JobDetails_AboutTheJob_')]",
     "//*[contains(@class,'jobs-description__content')]",
@@ -732,7 +752,11 @@ def find_job_description_text() -> str:
     for xpath in JOB_DESCRIPTION_XPATHS:
         try:
             for element in driver.find_elements(By.XPATH, xpath):
-                text = (element.text or "").strip()
+                # innerText, not .text: the React pane clips long descriptions behind
+                # "... more", and .text drops the clipped part, hiding words from the
+                # bad-word, clearance and sponsorship filters. Not textContent either: it
+                # glues "Requirements" + "Clearance" together and defeats whole-word matching.
+                text = (driver.execute_script("return arguments[0].innerText;", element) or element.text or "").strip()
                 if text:
                     return text
         except Exception:
@@ -942,6 +966,15 @@ def match_answer_to_option(answer: str | None, option_texts: list[str]) -> int |
 # renaming and re-nesting it, so try the known class families, then test ids, then any
 # element that visibly owns the apply button. `None` means "this render has no top card" -
 # callers must cope, because the rest of the job can still be read from the page.
+# 2026 React search page: the details pane has no class or test id of its own. It is the
+# largest container around the "About the job" heading that holds no result card, so the
+# apply-button search stays inside THIS job and never reaches the results list.
+JOB_DETAILS_PANE_XPATH = (
+    "//h2[normalize-space()='About the job']/ancestor::*["
+    "not(.//*[starts-with(@componentkey,'job-card-component-ref-')]) "
+    "and not(.//li[@data-occludable-job-id])][last()]"
+)
+
 TOP_CARD_XPATHS = (
     "//*[contains(@class,'job-details-jobs-unified-top-card')]",
     "//*[contains(@class,'jobs-unified-top-card')]",
@@ -954,6 +987,7 @@ TOP_CARD_XPATHS = (
     "or .//*[@data-testid='apply-button'] or .//*[contains(@aria-label,'Easy Apply')])]",
     "//*[contains(@class,'job-details') and (.//button[@id='jobs-apply-button-id'] "
     "or .//*[@data-testid='apply-button'] or .//*[contains(@aria-label,'Easy Apply')])]",
+    JOB_DETAILS_PANE_XPATH,
 )
 
 # Native modal sheets (the React search page's filter panel is one) that can sit on top of
@@ -1133,9 +1167,11 @@ def dismiss_open_dialogs(keep: WebElement | None = None, attempts: int = 3) -> b
 
 def find_apply_button(xpath: str, top_card: WebElement | None = None) -> WebElement | None:
     '''
-    Locate the apply button, preferring an open job-details sheet and then the job top
-    card over a document-wide search. Without that ordering, the React layout matches an
-    Easy Apply button in the search-results list, which the open details dialog covers.
+    Locate the apply button inside an open job-details sheet or the job top card - never
+    document-wide. The React layout has Easy Apply buttons in the search-results list, so a
+    page-wide fallback could click ANOTHER job's button and submit an application that
+    never went through the skip filters, logged under this job's ID. No button in scope
+    means None: the job is then treated as not Easy Apply, which is the safe failure.
     '''
     scopes: list[WebElement] = []
     for dialog in _open_dialogs():
@@ -1145,7 +1181,6 @@ def find_apply_button(xpath: str, top_card: WebElement | None = None) -> WebElem
         top_card = get_jobs_top_card()
     if top_card is not None:
         scopes.append(top_card)
-    scopes.append(driver)
 
     for scope in scopes:
         try:
@@ -1601,16 +1636,311 @@ def get_job_description(
 
 
 # Function to upload resume
+resume_step_captured = False
+
 def upload_resume(modal: WebElement, resume: str) -> tuple[bool, str]:
-    try:
-        modal.find_element(By.NAME, "file").send_keys(os.path.abspath(resume))
-        return True, os.path.basename(default_resume_path)
-    except: return False, "Previous resume"
+    '''
+    Attach `resume` on the current Easy Apply page. Returns (attached, resume name for the
+    applied-jobs CSV); "Previous resume" means LinkedIn's own selection stays attached.
+    - SDUI form: no file input exists. The resume step lists the resumes already on the
+      LinkedIn account as radios labelled with the file name, so the configured one is
+      selected by name; it must have been uploaded on LinkedIn once. "Upload resume" opens
+      the OS file picker, which a browser driver can't operate, so it is never clicked.
+    - Classic form: the file is sent to the dialog's file input (skipping a cover-letter
+      one) and counts only once LinkedIn shows its name.
+    '''
+    global resume_step_captured
+    name = os.path.basename(resume)
+    # Only radios labelled with a document name: Yes/No questions are radio groups too.
+    stored = [radio for radio in modal.find_elements(By.XPATH, ".//fieldset[@role='radiogroup']//input[@type='radio' and @aria-label]")
+              if re.search(r'\.(pdf|docx?)$', radio.get_attribute("aria-label") or "", re.IGNORECASE)]
+    if stored:
+        mine = [radio for radio in stored if radio.get_attribute("aria-label") == name]
+        if not mine:
+            print_lg(f'"{name}" is not among the resumes on your LinkedIn account, so the one LinkedIn selected stays attached. Upload it on LinkedIn once to have it used.')
+            return False, "Previous resume"
+        chosen = mine[0]            # newest first: LinkedIn lists the latest upload at the top
+        if not chosen.is_selected():
+            target = try_xp(modal, f'.//label[@for="{chosen.get_attribute("id")}"]', False)
+            try: (target or chosen).click()
+            except Exception: driver.execute_script("arguments[0].click();", chosen)
+        if chosen.is_selected():
+            print_lg(f'Selected resume "{name}".')
+            return True, name
+        logger.warning("Couldn't select resume %r on the resume step.", name)
+        return False, "Previous resume"
+    for file_input in modal.find_elements(By.XPATH, ".//input[@type='file']"):
+        try:
+            context = driver.execute_script(
+                "var c = arguments[0].closest('[componentkey]') || arguments[0].parentElement; return c ? c.innerText : '';",
+                file_input) or ""
+            if find_bad_word(context, ["cover letter"]): continue
+            file_input.send_keys(os.path.abspath(resume))
+            # Whole word: "tech_support_resume.pdf" (the previous upload) must not pass for "resume.pdf".
+            WebDriverWait(driver, 10).until(lambda d: find_bad_word(modal.text or "", [name]))
+            print_lg(f'Uploaded resume "{name}".')
+            return True, name
+        except Exception as e:
+            logger.warning("Couldn't upload resume %r: %s", name, e)
+    # A resume step we can't upload to: keep its HTML once, so the gap can be fixed from it.
+    if not resume_step_captured and find_bad_word(modal.text or "", ["upload a resume", "upload resume"]):
+        resume_step_captured = True
+        capture_page("Resume step, upload not found")
+    return False, "Previous resume"
 
 # Function to answer common questions for Easy Apply
 def answer_common_questions(label: str, answer: str | None) -> str | None:
     auth_answer = work_authorization_answer(label)
     return auth_answer if auth_answer is not None else answer
+
+
+FieldKind = Literal["select", "radio", "text", "textarea", "checkbox"]
+
+def configured_answer(kind: FieldKind, label: str, work_location: str) -> str | None:
+    '''
+    The one place that maps a lowercased question label to the user's configured answer,
+    shared by the classic and the SDUI readers. `None` = nothing configured; the caller
+    must not guess. An email/phone dropdown also gives `None` (keep what is selected).
+    '''
+    # The user's own table first: an explicit answer beats every built-in heuristic.
+    for phrase, screening in screening_answers.items():
+        if find_bad_word(label, [phrase]):
+            return screening
+    answer = None
+    if kind == "select":
+        # Whole words only, and work authorization first: "Are you currently legally
+        # authorized to work in the United States?" contains "state" and used to be
+        # answered with the state of residence.
+        auth_answer = work_authorization_answer(label)
+        if auth_answer is not None:
+            answer = auth_answer
+        elif label_has(label, 'email', 'phone'):
+            pass
+        elif label_has(label, 'gender', 'sex', 'sexual orientation'):
+            answer = gender
+        elif label_has(label, 'disability'):
+            answer = disability_status
+        elif label_has(label, 'proficiency'):
+            answer = 'Professional'
+        elif label_has(label, 'location', 'city', 'state', 'country'):
+            if label_has(label, 'country'):
+                answer = country
+            elif label_has(label, 'state'):
+                answer = state
+            elif label_has(label, 'city'):
+                answer = current_city if current_city else work_location
+            else:
+                answer = work_location
+        else:
+            answer = answer_common_questions(label, answer)
+    elif kind == "radio":
+        auth_answer = work_authorization_answer(label)
+        if auth_answer is not None: answer = auth_answer
+        elif label_has(label, 'veteran', 'protected'): answer = veteran_status
+        elif label_has(label, 'disability', 'handicapped'):
+            answer = disability_status
+        else: answer = answer_common_questions(label,answer)
+    elif kind == "text":
+        auth_answer = work_authorization_answer(label)
+        if auth_answer is not None: answer = auth_answer
+        elif label_has(label, 'experience', 'years'):
+            # Only the total. "How many years of Kubernetes experience do you have?"
+            # and "...experience with Python?" ask about ONE skill, and the user's
+            # total is a false answer to those - leave them for config/questions.py.
+            if find_bad_word(label, total_experience_terms) and not find_bad_word(label, skill_qualifier_terms):
+                answer = years_of_experience
+        elif label_has(label, 'phone', 'mobile'): answer = phone_number
+        elif label_has(label, 'street'): answer = street
+        elif label_has(label, 'email'):
+            # "Email address" contains the whole word "address", so without this guard it
+            # falls through below and types the user's CITY into the email box. There is no
+            # email value in config/personals.py, so leave it for LinkedIn's own prefill
+            # rather than guessing. ponytail: add `email` to personals.py to answer it.
+            print_lg(f'No configured answer for the email question "{label}". Leaving LinkedIn\'s own value in place.')
+        elif label_has(label, 'city', 'location', 'address'):
+            answer = current_city if current_city else work_location
+        elif label_has(label, 'signature'): answer = full_name # 'signature' in label or 'legal name' in label or 'your name' in label or 'full name' in label: answer = full_name     # What if question is 'name of the city or university you attend, name of referral etc?'
+        elif label_has(label, 'name', 'surname'):
+            if label_has(label, 'full'): answer = full_name
+            elif label_has(label, 'first') and not label_has(label, 'last'): answer = first_name
+            elif label_has(label, 'middle') and not label_has(label, 'last'): answer = middle_name
+            elif label_has(label, 'last', 'surname') and not label_has(label, 'first'): answer = last_name
+            elif label_has(label, 'employer'): answer = recent_employer
+            else: answer = full_name
+        elif label_has(label, 'notice'):
+            if label_has(label, 'month', 'months', 'monthly'):
+                answer = notice_period_months
+            elif label_has(label, 'week', 'weeks', 'weekly'):
+                answer = notice_period_weeks
+            else: answer = notice_period
+        elif label_has(label, 'salary', 'compensation', 'ctc', 'pay'):
+            if label_has(label, 'current', 'present'):
+                if label_has(label, 'month', 'months', 'monthly'):
+                    answer = current_ctc_monthly
+                elif label_has(label, 'lakh', 'lakhs'):
+                    answer = current_ctc_lakhs
+                else:
+                    answer = current_ctc
+            else:
+                if label_has(label, 'month', 'months', 'monthly'):
+                    answer = desired_salary_monthly
+                elif label_has(label, 'lakh', 'lakhs'):
+                    answer = desired_salary_lakhs
+                else:
+                    answer = desired_salary
+        elif label_has(label, 'linkedin'): answer = linkedIn
+        elif label_has(label, 'website', 'blog', 'portfolio', 'link', 'links'): answer = website
+        elif label_has(label, 'scale of 1-10'): answer = confidence_level
+        elif label_has(label, 'headline'): answer = linkedin_headline
+        elif label_has(label, 'hear', 'heard', 'come across') and label_has(label, 'this') and label_has(label, 'job', 'position'): answer = "https://github.com/GodsScion/Auto_job_applier_linkedIn"
+        elif label_has(label, 'state', 'province'): answer = state
+        elif label_has(label, 'zip', 'zipcode', 'postal', 'postcode', 'code'): answer = zipcode
+        elif label_has(label, 'country'): answer = country
+        else: answer = answer_common_questions(label,answer)
+    elif kind == "textarea":
+        if label_has(label, 'summary'): answer = linkedin_summary
+        elif label_has(label, 'cover'): answer = cover_letter
+    return answer
+
+
+# SDUI Easy Apply (late 2026): the classic data-test-form-element hooks are gone and every
+# field sits in a container whose componentkey starts with this prefix.
+SDUI_FIELD_XPATH = ".//*[starts-with(@componentkey,'easyApplyFieldFocus_')]"
+
+def _ai_text_answer(label_org: str, kind: str, job_description: str | None) -> str:
+    '''The AI fallback shared by the text and textarea branches: "" when it has no answer.'''
+    ai_answer = ""
+    if use_AI and aiClient:
+        try:
+            ai_answer = answer_question(aiClient, label_org, question_type=kind, job_description=job_description, user_information_all=user_information_all)
+        except Exception as e:
+            logger.warning("Failed to get AI answer! %s", e)
+    if ai_answer and isinstance(ai_answer, str) and ai_answer.strip():
+        print_lg(f'AI answered "{label_org}": "{ai_answer.strip()}"')
+        return ai_answer.strip()
+    return ""
+
+
+def answer_sdui_questions(modal: WebElement, questions_list: set, work_location: str, job_description: str | None = None) -> set:
+    '''
+    Reader for the SDUI Easy Apply dialog. Same answers and same safety rules as the
+    classic reader: no configured answer or no honest option match leaves the control
+    untouched and reports it in `unanswered_questions`; checkboxes are never ticked; a
+    control it does not recognise is left alone and reported.
+    '''
+    for field in modal.find_elements(By.XPATH, SDUI_FIELD_XPATH):
+        select = try_xp(field, ".//select", False)
+        radios = field.find_elements(By.XPATH, ".//input[@type='radio']")
+        text = try_xp(field, ".//input[@type='text']", False)
+        text_area = try_xp(field, ".//textarea", False)
+        checkbox = try_xp(field, ".//input[@type='checkbox']", False)
+        control = select or (radios[0] if radios else None) or text or text_area or checkbox
+        # The question is the control's aria-label; a <select> carries it in <label for=id>
+        # instead, and a checkbox group in the container's own first <p>.
+        label_org = ((control.get_attribute("aria-label") if control else None) or "").strip()
+        if not label_org and control:
+            for_label = try_xp(field, f'.//label[@for="{control.get_attribute("id")}"]', False)
+            label_org = (for_label.text if for_label else "").strip().rstrip("*").strip()
+        if not label_org:
+            heading = try_xp(field, "./p[1]", False)
+            label_org = (heading.text if heading else "").strip().rstrip("*").strip()
+        label_org = label_org or "Unknown"
+        label = label_org.lower()
+
+        if select:
+            select = Select(select)
+            prev_answer = select.first_selected_option.text
+            optionsText = [option.text for option in select.options]
+            options = "".join([f' "{option}",' for option in optionsText])
+            answer = prev_answer
+            if overwrite_previous_answers or prev_answer == "Select an option":
+                answer = configured_answer("select", label, work_location)
+                if answer is None and label_has(label, 'email', 'phone'): answer = prev_answer
+                try:
+                    if answer is None: raise NoSuchElementException(label_org)
+                    select.select_by_visible_text(answer)
+                except NoSuchElementException:
+                    matched = match_answer_to_option(answer, optionsText)
+                    if matched is not None:
+                        select.select_by_visible_text(optionsText[matched])
+                        answer = optionsText[matched]
+                    else:
+                        print_lg(f'No option matched "{answer or "a configured answer"}" for "{label_org}". Leaving it unanswered instead of guessing.')
+                        answer = prev_answer
+                        randomly_answered_questions.add((f'{label_org} [ {options} ]', "select"))
+                        unanswered_questions.add(f'{label_org} [ {options} ]')
+            questions_list.add((f'{label_org} [ {options} ]', answer, "select", prev_answer))
+        elif radios:
+            prev_answer = None
+            option_texts = []
+            options_labels = []
+            label_desc = label_org + ' [ '
+            for option in radios:
+                option_text = try_xp(option, "./ancestor::*[.//p][1][count(.//input)=1]//p", False)
+                option_texts.append(option_text.text if option_text else "")
+                options_labels.append(f'"{option_texts[-1] or "Unknown"}"<{option.get_attribute("value")}>')
+                if option.is_selected(): prev_answer = options_labels[-1]
+                label_desc += f' {options_labels[-1]},'
+            if overwrite_previous_answers or prev_answer is None:
+                answer = configured_answer("radio", label, work_location)
+                matched = option_texts.index(answer) if answer in option_texts else match_answer_to_option(answer, option_texts)
+                if matched is None:
+                    print_lg(f'No option matched "{answer}" for "{label_desc} ]". Leaving it unanswered instead of guessing.')
+                    answer = prev_answer
+                    randomly_answered_questions.add((f'{label_desc} ]', "radio"))
+                    unanswered_questions.add(f'{label_desc} ]')
+                else:
+                    chosen = radios[matched]
+                    # The <input> itself is covered by its empty <label for=id>, which is what takes the click.
+                    click_target = try_xp(field, f'.//label[@for="{chosen.get_attribute("id")}"]', False)
+                    try:
+                        (click_target or chosen).click()
+                    except Exception:
+                        driver.execute_script("arguments[0].click();", chosen)
+                    answer = options_labels[matched]
+            else: answer = prev_answer
+            questions_list.add((label_desc + " ]", answer, "radio", prev_answer))
+        elif text or text_area:
+            box = text or text_area
+            kind = "text" if text else "textarea"
+            answer = ""
+            prev_answer = box.get_attribute("value")
+            if not prev_answer or overwrite_previous_answers:
+                answer = configured_answer(kind, label, work_location)
+                answer = "" if answer is None else answer
+                do_actions = bool(text and answer) and label_has(label, 'city', 'location', 'address') and answer == (current_city if current_city else work_location)
+                if answer == "":
+                    answer = _ai_text_answer(label_org, kind, job_description)
+                    if answer == "":
+                        print_lg(f'No answer for the {kind} question "{label_org}". Leaving it empty - add it to config/questions.py.')
+                        randomly_answered_questions.add((label_org, kind))
+                        unanswered_questions.add(label_org)
+                box.clear()
+                human_type(box, answer)
+                if do_actions:
+                    sleep(2)
+                    actions.send_keys(Keys.ARROW_DOWN)
+                    actions.send_keys(Keys.ENTER).perform()
+            questions_list.add((label, box.get_attribute("value"), kind, prev_answer))
+        elif checkbox:
+            if checkbox.get_attribute("id") == "follow-company-checkbox": continue
+            prev_answer = checkbox.is_selected()
+            if not prev_answer:
+                # Same rule as the classic reader: never tick, report it.
+                term = find_bad_word(label_org, attestation_terms)
+                blocked = f'{label_org} ([ ] {label_org})'
+                print_lg('Not ticking "{}": it {}. Tick it yourself, it is not something to guess.'.format(
+                    blocked, f'is an attestation or consent ("{term}")' if term else 'cannot be classified'))
+                randomly_answered_questions.add((blocked, "checkbox"))
+                unanswered_questions.add(blocked)
+            questions_list.add((f'{label} ([X] {label_org})', prev_answer, "checkbox", prev_answer))
+        else:
+            # Never touched: a control we cannot read is a question we cannot answer.
+            blocked = field.get_attribute("componentkey") or "Unknown"
+            print_lg(f'Unrecognised control in SDUI field "{blocked}". Leaving it untouched.')
+            randomly_answered_questions.add((blocked, "unknown"))
+            unanswered_questions.add(blocked)
+    return questions_list
 
 
 # Function to answer the questions for Easy Apply
@@ -1622,6 +1952,8 @@ def answer_questions(modal: WebElement, questions_list: set, work_location: str,
     all_questions = modal.find_elements(By.XPATH, ".//div[@data-test-form-element]")
     # Per-pass, not cumulative: the caller compares consecutive passes to spot a stall.
     unanswered_questions.clear()
+    if modal.find_elements(By.XPATH, SDUI_FIELD_XPATH):
+        return answer_sdui_questions(modal, questions_list, work_location, job_description)
     # all_list_questions = modal.find_elements(By.XPATH, ".//div[@data-test-text-entity-list-form-component]")
     # all_single_line_questions = modal.find_elements(By.XPATH, ".//div[@data-test-single-line-text-form-component]")
     # all_questions = all_questions + all_list_questions + all_single_line_questions
@@ -1653,32 +1985,10 @@ def answer_questions(modal: WebElement, questions_list: set, work_location: str,
                 options = "".join([f' "{option}",' for option in optionsText])
             prev_answer = selected_option
             if overwrite_previous_answers or selected_option == "Select an option":
-                # Pick a sensible answer for the dropdown from the question label.
-                # Whole words only, and work authorization first: "Are you currently legally
-                # authorized to work in the United States?" contains "state" and used to be
-                # answered with the state of residence.
-                auth_answer = work_authorization_answer(label)
-                if auth_answer is not None:
-                    answer = auth_answer
-                elif label_has(label, 'email', 'phone'):
+                answer = configured_answer("select", label, work_location)
+                # configured_answer leaves email/phone empty: keep what is already selected.
+                if answer is None and label_has(label, 'email', 'phone'):
                     answer = prev_answer
-                elif label_has(label, 'gender', 'sex', 'sexual orientation'):
-                    answer = gender
-                elif label_has(label, 'disability'):
-                    answer = disability_status
-                elif label_has(label, 'proficiency'):
-                    answer = 'Professional'
-                elif label_has(label, 'location', 'city', 'state', 'country'):
-                    if label_has(label, 'country'):
-                        answer = country
-                    elif label_has(label, 'state'):
-                        answer = state
-                    elif label_has(label, 'city'):
-                        answer = current_city if current_city else work_location
-                    else:
-                        answer = work_location
-                else:
-                    answer = answer_common_questions(label, answer)
                 try:
                     if answer is None: raise NoSuchElementException(label_org)
                     select.select_by_visible_text(answer)
@@ -1728,12 +2038,7 @@ def answer_questions(modal: WebElement, questions_list: set, work_location: str,
                 label_org += f' {options_labels[-1]},'
 
             if overwrite_previous_answers or prev_answer is None:
-                auth_answer = work_authorization_answer(label)
-                if auth_answer is not None: answer = auth_answer
-                elif label_has(label, 'veteran', 'protected'): answer = veteran_status
-                elif label_has(label, 'disability', 'handicapped'): 
-                    answer = disability_status
-                else: answer = answer_common_questions(label,answer)
+                answer = configured_answer("radio", label, work_location)
                 foundOption = try_xp(radio, f".//label[normalize-space()='{answer}']", False) if answer else False
                 if foundOption: 
                     actions.move_to_element(foundOption).click().perform()
@@ -1767,74 +2072,12 @@ def answer_questions(modal: WebElement, questions_list: set, work_location: str,
 
             prev_answer = text.get_attribute("value")
             if not prev_answer or overwrite_previous_answers:
-                auth_answer = work_authorization_answer(label)
-                if auth_answer is not None: answer = auth_answer
-                elif label_has(label, 'experience', 'years'):
-                    # Only the total. "How many years of Kubernetes experience do you have?"
-                    # and "...experience with Python?" ask about ONE skill, and the user's
-                    # total is a false answer to those - leave them for config/questions.py.
-                    if find_bad_word(label, total_experience_terms) and not find_bad_word(label, skill_qualifier_terms):
-                        answer = years_of_experience
-                elif label_has(label, 'phone', 'mobile'): answer = phone_number
-                elif label_has(label, 'street'): answer = street
-                elif label_has(label, 'email'):
-                    # "Email address" contains the whole word "address", so without this guard it
-                    # falls through below and types the user's CITY into the email box. There is no
-                    # email value in config/personals.py, so leave it for LinkedIn's own prefill
-                    # rather than guessing. ponytail: add `email` to personals.py to answer it.
-                    print_lg(f'No configured answer for the email question "{label_org}". Leaving LinkedIn\'s own value in place.')
-                elif label_has(label, 'city', 'location', 'address'):
-                    answer = current_city if current_city else work_location
-                    do_actions = True
-                elif label_has(label, 'signature'): answer = full_name # 'signature' in label or 'legal name' in label or 'your name' in label or 'full name' in label: answer = full_name     # What if question is 'name of the city or university you attend, name of referral etc?'
-                elif label_has(label, 'name', 'surname'):
-                    if label_has(label, 'full'): answer = full_name
-                    elif label_has(label, 'first') and not label_has(label, 'last'): answer = first_name
-                    elif label_has(label, 'middle') and not label_has(label, 'last'): answer = middle_name
-                    elif label_has(label, 'last', 'surname') and not label_has(label, 'first'): answer = last_name
-                    elif label_has(label, 'employer'): answer = recent_employer
-                    else: answer = full_name
-                elif label_has(label, 'notice'):
-                    if label_has(label, 'month', 'months', 'monthly'):
-                        answer = notice_period_months
-                    elif label_has(label, 'week', 'weeks', 'weekly'):
-                        answer = notice_period_weeks
-                    else: answer = notice_period
-                elif label_has(label, 'salary', 'compensation', 'ctc', 'pay'): 
-                    if label_has(label, 'current', 'present'):
-                        if label_has(label, 'month', 'months', 'monthly'):
-                            answer = current_ctc_monthly
-                        elif label_has(label, 'lakh', 'lakhs'):
-                            answer = current_ctc_lakhs
-                        else:
-                            answer = current_ctc
-                    else:
-                        if label_has(label, 'month', 'months', 'monthly'):
-                            answer = desired_salary_monthly
-                        elif label_has(label, 'lakh', 'lakhs'):
-                            answer = desired_salary_lakhs
-                        else:
-                            answer = desired_salary
-                elif label_has(label, 'linkedin'): answer = linkedIn
-                elif label_has(label, 'website', 'blog', 'portfolio', 'link', 'links'): answer = website
-                elif label_has(label, 'scale of 1-10'): answer = confidence_level
-                elif label_has(label, 'headline'): answer = linkedin_headline
-                elif label_has(label, 'hear', 'heard', 'come across') and label_has(label, 'this') and label_has(label, 'job', 'position'): answer = "https://github.com/GodsScion/Auto_job_applier_linkedIn"
-                elif label_has(label, 'state', 'province'): answer = state
-                elif label_has(label, 'zip', 'zipcode', 'postal', 'postcode', 'code'): answer = zipcode
-                elif label_has(label, 'country'): answer = country
-                else: answer = answer_common_questions(label,answer)
+                answer = configured_answer("text", label, work_location)
+                answer = "" if answer is None else answer
+                do_actions = bool(answer) and label_has(label, 'city', 'location', 'address') and answer == (current_city if current_city else work_location)
                 if answer == "":
-                    ai_answer = ""
-                    if use_AI and aiClient:
-                        try:
-                            ai_answer = answer_question(aiClient, label_org, question_type="text", job_description=job_description, user_information_all=user_information_all)
-                        except Exception as e:
-                            logger.warning("Failed to get AI answer! %s", e)
-                    if ai_answer and isinstance(ai_answer, str) and ai_answer.strip():
-                        answer = ai_answer.strip()
-                        print_lg(f'AI answered "{label_org}": "{answer}"')
-                    else:
+                    answer = _ai_text_answer(label_org, "text", job_description)
+                    if answer == "":
                         # Leave it empty. It used to fall back to `years_of_experience`, so
                         # "How many years of Kubernetes?", "What is your expected salary?"
                         # and "How many people did you manage?" were all submitted as the
@@ -1861,19 +2104,10 @@ def answer_questions(modal: WebElement, questions_list: set, work_location: str,
             answer = ""
             prev_answer = text_area.get_attribute("value")
             if not prev_answer or overwrite_previous_answers:
-                if label_has(label, 'summary'): answer = linkedin_summary
-                elif label_has(label, 'cover'): answer = cover_letter
+                answer = configured_answer("textarea", label, work_location) or ""
                 if answer == "":
-                    ai_answer = ""
-                    if use_AI and aiClient:
-                        try:
-                            ai_answer = answer_question(aiClient, label_org, question_type="textarea", job_description=job_description, user_information_all=user_information_all)
-                        except Exception as e:
-                            logger.warning("Failed to get AI answer! %s", e)
-                    if ai_answer and isinstance(ai_answer, str) and ai_answer.strip():
-                        answer = ai_answer.strip()
-                        print_lg(f'AI answered "{label_org}": "{answer}"')
-                    else:
+                    answer = _ai_text_answer(label_org, "textarea", job_description)
+                    if answer == "":
                         randomly_answered_questions.add((label_org, "textarea"))
                         unanswered_questions.add(label_org)
             text_area.clear()
@@ -1933,6 +2167,24 @@ apply_button_xpath = (
     "or contains(@aria-label,'Easy Apply') or normalize-space(.)='Easy Apply')]"
 )
 
+def log_apply_controls() -> None:
+    '''
+    Log the apply buttons/links in this job's details card. When Easy Apply detection
+    misses on a new LinkedIn layout, this line shows what the real control looks like.
+    '''
+    try:
+        card = get_jobs_top_card()
+        if card is None:
+            print_lg("Apply controls on this job: no job details card found.")
+            return
+        labels = []
+        for control in card.find_elements(By.XPATH, ".//*[(self::button or self::a) and contains(translate(concat(@aria-label, ' ', normalize-space(.)), 'APLY', 'aply'), 'apply')]"):
+            labels.append(f'{control.tag_name}: "{control.get_attribute("aria-label") or ""}" / "{(control.text or "").strip()[:40]}"')
+        print_lg(f"Apply controls on this job: {labels or 'none'}")
+    except Exception as e:
+        logger.warning("Couldn't list the apply controls. %s", e)
+
+
 def external_apply(pagination_element: WebElement, job_id: str, job_link: str, resume: str, date_listed, application_link: str, screenshot_name: str) -> tuple[bool, str, int]:
     '''
     Function to open new tab and save external job application links
@@ -1943,15 +2195,20 @@ def external_apply(pagination_element: WebElement, job_id: str, job_link: str, r
             if "exceeded the daily application limit" in driver.find_element(By.CLASS_NAME, "artdeco-inline-feedback__message").text: dailyEasyApplyLimitReached = True
         except: pass
         print_lg("Not an Easy Apply job (easy_apply_only is on), skipping it.")
-        if pagination_element != None:
-            # Count it. This used to return before touching any counter, so a run where
-            # Easy Apply detection was broken summarised as 0/0/0/0 - "it found no jobs".
-            skip_count += 1
-            return True, application_link, tabs_count
+        log_apply_controls()
+        # Always a skip. It used to fall through to the external-apply click whenever no
+        # pagination was found (every React results page), logging each job as failed.
+        # Count it: returning before touching any counter made a run where Easy Apply
+        # detection was broken summarise as 0/0/0/0 - "it found no jobs".
+        skip_count += 1
+        return True, application_link, tabs_count
     try:
         # The design-system button SIZE class this used to also require (artdeco-button--<n>)
         # has nothing to do with applying and churns with every restyle, so it's gone.
-        wait.until(EC.element_to_be_clickable((By.XPATH, apply_button_xpath))).click()
+        # Scoped to this job's top card / sheet; see find_apply_button for why not page-wide.
+        apply_button = find_apply_button(apply_button_xpath)
+        if apply_button is None: raise NoSuchElementException("No apply button in this job's top card")
+        apply_button.click()
         wait_span_click(driver, "Continue", 1, True, False)
         windows = driver.window_handles
         tabs_count = len(windows)
@@ -1993,6 +2250,21 @@ submit_button_xpath = (
     'translate(normalize-space(.), "ABCDEFGHIJKLMNOPQRSTUVWXYZ", '
     '"abcdefghijklmnopqrstuvwxyz")="submit application")]'
 )
+
+
+def wait_for_form_step(modal: WebElement, timeout: float = 8.0) -> bool:
+    '''
+    Wait until the Easy Apply dialog shows a Next, Review or Submit button. The SDUI dialog
+    renders each page a moment AFTER it opens or after Next is clicked; looking once made
+    the bot miss a Next button that was about to appear and abandon the application.
+    '''
+    try:
+        WebDriverWait(driver, timeout).until(lambda d: any(
+            pick_first_displayed(modal.find_elements(By.XPATH, xpath))
+            for xpath in (next_button_xpath, review_button_xpath, submit_button_xpath)))
+        return True
+    except TimeoutException:
+        return False
 
 # Easy Apply detection strategies, tried in order, most stable signal first. The button also
 # still says "Easy Apply" in its aria-label - the widely repeated claim that LinkedIn dropped
@@ -2059,6 +2331,26 @@ def screenshot(driver: WebDriver, job_id: str, failedAt: str) -> str:
     # for char in special_chars:  path = path.replace(char, '-')
     driver.save_screenshot(path.replace("//","/"))
     return screenshot_name
+
+
+def capture_page(tag: str) -> str:
+    '''
+    Saves a screenshot and the page's HTML into logs/screenshots/, so a page the bot
+    couldn't read can be inspected after the browser has closed.
+    - Returns the saved files' base name, or "Not Available" if the capture failed.
+    '''
+    stamp = datetime.now().strftime("%Y-%m-%d %H.%M.%S")
+    base = re.sub(r'[\\/:*?"<>|]', '-', f"{tag} - {stamp}")
+    folder = os.path.join(logs_folder_path, "screenshots")
+    try:
+        driver.save_screenshot(os.path.join(folder, base + ".png"))
+        with open(os.path.join(folder, base + ".html"), "w", encoding="utf-8") as page_file:
+            page_file.write(driver.page_source)
+        print_lg(f'Saved a screenshot and the HTML of {driver.current_url} as "{base}" in {folder}')
+        return base
+    except Exception as e:
+        logger.warning("Couldn't capture the page. %s", e)
+        return "Not Available"
 #>
 
 
@@ -2277,7 +2569,7 @@ def apply_to_jobs(search_terms: list[str]) -> None:
 
     if randomize_search_order:  shuffle(search_terms)
     for searchTerm in search_terms:
-        driver.get(f"https://www.linkedin.com/jobs/search/?keywords={searchTerm}")
+        driver.get(search_url(searchTerm))
         print_lg("\n________________________________________________________________________________________________________________________\n")
         print_lg(f'\n>>>> Now searching for "{searchTerm}" <<<<\n\n')
 
@@ -2419,6 +2711,12 @@ def apply_to_jobs(search_terms: list[str]) -> None:
                     if easy_apply_modal_is_open():
                         logger.warning("An Easy Apply modal was left open from the previous job; discarding it first.")
                         discard_job()
+                    if easy_apply_modal_is_open():
+                        # Still open: the detection loop below would take it for THIS job's
+                        # modal and submit the previous job's application under this job's ID.
+                        logger.error('Could not close a leftover Easy Apply modal. Skipping "%s | %s" (Job ID: %s) rather than submitting the wrong application.', title, company, job_id)
+                        failed_count += 1
+                        continue
                     # Is this an Easy Apply job? Try each locator in `easy_apply_locators` in
                     # turn and confirm by the modal opening; a new browser tab means external.
                     # The React search page can leave its filter sheet open as a native
@@ -2493,6 +2791,7 @@ def apply_to_jobs(search_terms: list[str]) -> None:
                             try:
                                 errored = ""
                                 modal = find_easy_apply_modal(5)
+                                wait_for_form_step(modal)
                                 wait_xp_click(modal, next_button_xpath, 1)
                                 resume = "Previous resume"
                                 next_button = True
@@ -2508,14 +2807,21 @@ def apply_to_jobs(search_terms: list[str]) -> None:
                                             next_counter = 1
                                             continue
                                         if questions_list: print_lg("Stuck for one or some of the following questions...", questions_list)
-                                        screenshot_name = screenshot(driver, job_id, "Failed at questions")
+                                        # Screenshot AND the form's HTML: a screenshot alone can't
+                                        # show why no question element was recognised.
+                                        screenshot_name = capture_page(f"{job_id} - Failed at questions")
                                         errored = "stuck"
                                         raise Exception("Seems like stuck in a continuous loop of next, probably because of new questions.")
+                                    wait_for_form_step(modal)
                                     questions_list = answer_questions(modal, questions_list, work_location, job_description=description)
                                     # `pause_at_failed_question` users want the manual prompt the
                                     # counter above gives them, so only bail out when it is off.
                                     if not pause_at_failed_question and questions_are_stalled(blocked_questions):
                                         errored = "stuck"
+                                        # A question the reader couldn't even label is a reader gap,
+                                        # not a missing config answer: keep the form's HTML to fix it.
+                                        if any(q.startswith("Unknown") for q in unanswered_questions):
+                                            capture_page(f"{job_id} - Unlabelled question")
                                         raise UnansweredQuestions(
                                             'Skipping "{}" - no answer in config/questions.py for:\n  {}'.format(
                                                 title, "\n  ".join(sorted(unanswered_questions))))
@@ -2547,8 +2853,13 @@ def apply_to_jobs(search_terms: list[str]) -> None:
                                 if errored == "stuck":
                                     discard_reason = "Required questions left unanswered."
                                 elif stop_before_submit:
-                                    print_lg('"stop_before_submit" is on: reached the Review step with everything filled in. Discarding this application instead of submitting it.')
-                                    raise StoppedBeforeSubmit("Reached Review with everything filled in, then discarded because stop_before_submit is on.")
+                                    # Report what a real run would do: submit only if the button is
+                                    # on screen, else discard. The capture shows what would be sent.
+                                    submit_ready = modal is not None and pick_first_displayed(modal.find_elements(By.XPATH, submit_button_xpath))
+                                    outcome = "Submit application is on screen, a real run would submit now" if submit_ready else "no Submit application button on screen, a real run would discard this application"
+                                    capture_page(f"{job_id} - Dry run, {'ready to submit' if submit_ready else 'no submit button'}")
+                                    print_lg(f'"stop_before_submit" is on: {outcome} (resume: {resume}). Discarding it instead.')
+                                    raise StoppedBeforeSubmit(f"Dry run stopped: {outcome}.")
                                 elif errored != "stuck" and cur_pause_before_submit:
                                     decision = pyautogui.confirm('1. Please verify your information.\n2. If you edited something, please return to this final screen.\n3. DO NOT CLICK "Submit Application".\n\n\n\n\nYou can turn off "Pause before submit" setting in config.py\nTo TEMPORARILY disable pausing, click "Disable Pause"', "Confirm your information",["Disable Pause", "Discard Application", "Submit Application"])
                                     if decision == "Discard Application": discard_reason = "Job application discarded by user!"
@@ -2631,6 +2942,11 @@ def apply_to_jobs(search_terms: list[str]) -> None:
                     print_lg(f"\n>-> Didn't find Page {current_page+1}. Probably at the end page of results!\n")
                     break
 
+        except TimeoutException:
+            # Must come before WebDriverException, its parent class: otherwise a results page
+            # that never rendered is reported as a closed browser and ends the whole run.
+            logger.error('No job listings loaded for "%s". Moving on to the next search term.', searchTerm)
+            capture_page(f"No job listings - {searchTerm}")
         except (NoSuchWindowException, WebDriverException) as e:
             logger.error("The browser window was closed or the session became invalid. Stopping.", exc_info=e)
             raise e  # let the outer handler deal with it

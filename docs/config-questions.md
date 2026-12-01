@@ -79,6 +79,34 @@ The tool reshapes these to fit the question it is asked:
 For a dry run that fills everything in and stops without submitting, see
 [`stop_before_submit`](config-settings.md#dry-runs-stop_before_submit).
 
+## Screening questions (`screening_answers`)
+
+Employers add their own questions to Easy Apply: "Are you 18 years of age or older?",
+"Are you comfortable commuting to this job's location?", "What is your highest level of
+education?". None of the settings above answers them, so without an entry here the bot
+leaves them blank and skips the job. It never guesses.
+
+```python
+screening_answers = {
+    "18 years of age": "Yes",
+    "commuting": "Yes",
+    "highest level of education": "Bachelor's Degree",
+}
+```
+
+- Each key is a phrase looked for in the question as **whole words**, ignoring case.
+  `"age"` does not match "manage" or "language".
+- The **first** matching key wins, and the table is checked **before** every built-in rule.
+  Put specific phrases before general ones, and keep phrases specific: a key like
+  `"experience"` would answer every experience question with one value.
+- The value is typed as-is into a text box, or matched to the closest option of a Yes/No or
+  dropdown question (whole words again). If no option honestly matches, the question stays
+  unanswered and the job is skipped.
+- Checkboxes are never ticked from this table. Consents and attestations are yours to make.
+
+The control panel has no field for this table. Edit `config/questions.py`, or add a
+`"screening_answers"` entry under `"questions"` in `user_config.json`.
+
 ## Not yet implemented
 
 `currency` (the currency tag appended to salary answers for employers that accept text

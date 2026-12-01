@@ -102,6 +102,11 @@ def validate_questions() -> None | ValueError | TypeError:
     check_boolean(pause_at_failed_question, "pause_at_failed_question")
     check_boolean(overwrite_previous_answers, "overwrite_previous_answers")
 
+    # Read defensively: an older config/questions.py has no screening_answers.
+    answers = globals().get("screening_answers", {})
+    if not isinstance(answers, dict) or not all(isinstance(k, str) and k.strip() and isinstance(v, str) for k, v in answers.items()):
+        raise TypeError(f'Invalid input for "screening_answers" in {__validation_file_path}. It must be a dictionary of "question phrase": "answer" text pairs, e.g. {{"18 years of age": "Yes"}}.')
+
 
 from config.search import *
 def validate_search() -> None | ValueError | TypeError:
