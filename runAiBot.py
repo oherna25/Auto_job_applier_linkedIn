@@ -67,6 +67,7 @@ if run_in_background == True:
 # so the process hangs forever and reads as "the bot does nothing". Work that out once
 # and degrade every dialog in this file to a log line.
 interactive_session = not run_in_background and bool(getattr(sys.stdout, "isatty", lambda: False)())
+pause_before_submit_requested = pause_before_submit
 if not interactive_session:
     pause_at_failed_question = False
     pause_before_submit = False
@@ -129,6 +130,20 @@ about_company_for_ai = None  # filled in later, once we're processing a specific
 # Dry run: fill everything in, reach the Review step, then discard instead of submitting.
 # Belongs in config/settings.py; read defensively so an older config keeps working.
 stop_before_submit = globals().get("stop_before_submit", False)
+
+
+def must_stop_before_submit(stop_requested: bool, pause_requested: bool, interactive: bool) -> bool:
+    '''
+    True when no application may be submitted this run. Besides the explicit dry run, a
+    requested pause that this run cannot show (control panel or background run, where the
+    dialog is suppressed) must not turn into an unconfirmed submit: it becomes a dry run.
+    '''
+    return stop_requested or (pause_requested and not interactive)
+
+if must_stop_before_submit(stop_before_submit, pause_before_submit_requested, interactive_session) and not stop_before_submit:
+    print_lg('"pause_before_submit" is on, but this run cannot show the pause dialog (started from the control panel or with run_in_background). '
+             "Running as a dry run instead: nothing will be submitted. Start runAiBot.py from a terminal to confirm each application yourself.")
+    stop_before_submit = True
 
 # "Are you legally authorized to work here?" is a different question from "do you need
 # sponsorship?". Belongs in config/questions.py; read defensively so an older config keeps

@@ -968,3 +968,15 @@ def test_yes_no_radio_groups_are_not_mistaken_for_the_resume_list(bot, resume_en
 
     assert bot.upload_resume(step, "all resumes/default/resume.pdf") == (True, "resume.pdf")
     assert upload.sent
+
+
+# ------- V: a pause nobody can answer must never become a silent submit -------
+@pytest.mark.parametrize("stop, pause, interactive, expected", [
+    (True,  False, False, True),    # explicit dry run
+    (True,  True,  True,  True),    # dry run wins over the pause
+    (False, True,  False, True),    # control panel / background: pause impossible -> dry run
+    (False, True,  True,  False),   # terminal: the pause dialog guards each submit
+    (False, False, False, False),   # user asked for unattended submits
+])
+def test_unanswerable_pause_turns_the_run_into_a_dry_run(bot, stop, pause, interactive, expected):
+    assert bot.must_stop_before_submit(stop, pause, interactive) is expected
