@@ -778,12 +778,33 @@ def test_react_details_pane_is_a_top_card_that_excludes_the_results_list(bot):
     assert "job-card-component-ref-" in xpath and "data-occludable-job-id" in xpath
 
 
-# ----------------- R: Easy Apply filter rides in the search URL -------------------
-def test_search_url_carries_easy_apply_filter(bot, monkeypatch):
-    monkeypatch.setattr(bot, "easy_apply_only", True)
-    assert bot.search_url("C# Help Desk") == "https://www.linkedin.com/jobs/search/?keywords=C%23+Help+Desk&f_AL=true"
-    monkeypatch.setattr(bot, "easy_apply_only", False)
-    assert "f_AL" not in bot.search_url("Help Desk")
+# ----------------- R: search filters ride in the search URL -------------------
+def _search_settings(bot, monkeypatch, **overrides):
+    settings = dict(search_location="", date_posted="", sort_by="", experience_level=[], job_type=[],
+                    on_site=[], easy_apply_only=False, under_10_applicants=False)
+    settings.update(overrides)
+    for name, value in settings.items():
+        monkeypatch.setattr(bot, name, value)
+
+
+def test_search_url_carries_every_filter_linkedin_accepts_in_the_url(bot, monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+    _search_settings(bot, monkeypatch, search_location="Chicago, Illinois, United States",
+                     date_posted="Past week", sort_by="Most recent",
+                     experience_level=["Entry level", "Associate", "Mid-Senior level"],
+                     job_type=["Full-time", "Contract"], on_site=["On-site", "Hybrid", "Remote"],
+                     easy_apply_only=True, under_10_applicants=True)
+
+    query = parse_qs(urlsplit(bot.search_url("C# Help Desk")).query)
+
+    assert query == {"keywords": ["C# Help Desk"], "location": ["Chicago, Illinois, United States"],
+                     "f_TPR": ["r604800"], "sortBy": ["DD"], "f_E": ["2,3,4"], "f_JT": ["F,C"],
+                     "f_AL": ["true"], "f_EA": ["true"]}       # all three workplace types: no f_WT
+
+
+def test_search_url_leaves_out_filters_that_are_not_set(bot, monkeypatch):
+    _search_settings(bot, monkeypatch, date_posted="Any time")
+    assert bot.search_url("Help Desk") == "https://www.linkedin.com/jobs/search/?keywords=Help+Desk"
 
 
 # ------- S: the SDUI dialog renders its page late; wait for a step button -------
@@ -980,3 +1001,44 @@ def test_yes_no_radio_groups_are_not_mistaken_for_the_resume_list(bot, resume_en
 ])
 def test_unanswerable_pause_turns_the_run_into_a_dry_run(bot, stop, pause, interactive, expected):
     assert bot.must_stop_before_submit(stop, pause, interactive) is expected
+
+
+# ------- W: the React search page gets no click-based filters at all -------
+def test_react_search_page_clicks_no_filters(bot, monkeypatch):
+    '''Clicking "Full-time" as page text hit a job's "✓ Full-time" badge and hung the run.'''
+    monkeypatch.setattr(bot, "driver", types.SimpleNamespace(current_url="https://www.linkedin.com/jobs/search-results/?keywords=x"))
+    monkeypatch.setattr(bot, "print_lg", lambda *a, **k: None)
+    monkeypatch.setattr(bot, "dismiss_open_dialogs", lambda *a, **k: True)
+    monkeypatch.setattr(bot, "pause_after_filters", False)
+    for clicker in ("set_search_location", "wait_span_click", "multi_sel_noWait", "boolean_button_click"):
+        monkeypatch.setattr(bot, clicker, lambda *a, **k: pytest.fail("no filter may be clicked on the React page"))
+
+    bot.apply_filters()
+
+
+def test_filters_without_a_url_parameter_are_reported(bot, monkeypatch):
+    for name in ("salary", "companies", "location", "industry", "job_function", "job_titles",
+                 "benefits", "commitments", "in_your_network", "fair_chance_employer"):
+        monkeypatch.setattr(bot, name, [] if name not in ("salary", "in_your_network", "fair_chance_employer") else ("" if name == "salary" else False))
+    assert bot.filters_missing_from_url() == []
+    monkeypatch.setattr(bot, "companies", ["Acme"])
+    assert bot.filters_missing_from_url() == ["companies"]
+
+
+@pytest.mark.parametrize("workplaces, f_wt, reported", [
+    (["Remote"], ["2"], False),
+    (["On-site", "Hybrid", "Remote"], None, False),   # all three = unfiltered, as intended
+    (["On-site", "Hybrid"], None, True),              # can't express two: searched unfiltered, reported
+])
+def test_workplace_filter_is_sent_only_for_a_single_type(bot, monkeypatch, workplaces, f_wt, reported):
+    """Live 2026-12-01: f_WT=1,3,2 turned the search into Remote-only (the page keeps the last value)."""
+    from urllib.parse import parse_qs, urlsplit
+    _search_settings(bot, monkeypatch, on_site=workplaces)
+    for name in ("salary", "companies", "location", "industry", "job_function", "job_titles",
+                 "benefits", "commitments"):
+        monkeypatch.setattr(bot, name, "" if name == "salary" else [])
+    monkeypatch.setattr(bot, "in_your_network", False)
+    monkeypatch.setattr(bot, "fair_chance_employer", False)
+
+    assert parse_qs(urlsplit(bot.search_url("x")).query).get("f_WT") == f_wt
+    assert bool(bot.filters_missing_from_url()) is reported

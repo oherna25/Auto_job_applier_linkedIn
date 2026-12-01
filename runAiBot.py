@@ -280,14 +280,40 @@ def set_search_location() -> None:
             logger.warning("Failed to update search location, continuing with default location! %s", e)
 
 
+# LinkedIn's search URL parameters for the filters in config/search.py. The 2026 React
+# search page has no filter panel to click, so these are the only way to apply them there.
+DATE_POSTED_PARAM = {"Past 24 hours": "r86400", "Past week": "r604800", "Past month": "r2592000"}
+SORT_BY_PARAM = {"Most recent": "DD", "Most relevant": "R"}
+EXPERIENCE_PARAM = {"Internship": "1", "Entry level": "2", "Associate": "3", "Mid-Senior level": "4", "Director": "5", "Executive": "6"}
+JOB_TYPE_PARAM = {"Full-time": "F", "Part-time": "P", "Contract": "C", "Temporary": "T", "Volunteer": "V", "Internship": "I", "Other": "O"}
+WORKPLACE_PARAM = {"On-site": "1", "Remote": "2", "Hybrid": "3"}
+
 def search_url(search_term: str) -> str:
-    '''
-    The job search URL. `f_AL=true` is LinkedIn's own Easy Apply filter: on the 2026 React
-    search page the "Easy Apply" toggle can't be clicked, so it goes in the URL instead.
-    '''
+    '''The job search URL, with every filter that has a URL parameter applied in it.'''
     query = {"keywords": search_term}
+    if search_location.strip(): query["location"] = search_location.strip()
+    if date_posted in DATE_POSTED_PARAM: query["f_TPR"] = DATE_POSTED_PARAM[date_posted]
+    if sort_by in SORT_BY_PARAM: query["sortBy"] = SORT_BY_PARAM[sort_by]
+    for param, chosen, codes in (("f_E", experience_level, EXPERIENCE_PARAM),
+                                 ("f_JT", job_type, JOB_TYPE_PARAM)):
+        if chosen: query[param] = ",".join(codes[name] for name in chosen)
+    # The React page keeps only the LAST f_WT value: "1,3,2" (all three) became Remote-only.
+    # So send it only for a single workplace type; several types are searched unfiltered.
+    if len(on_site) == 1: query["f_WT"] = WORKPLACE_PARAM[on_site[0]]
     if easy_apply_only: query["f_AL"] = "true"
+    if under_10_applicants: query["f_EA"] = "true"
     return "https://www.linkedin.com/jobs/search/?" + urlencode(query)
+
+
+def filters_missing_from_url() -> list[str]:
+    '''The configured filters search_url() cannot carry; the React page has nowhere to click them.'''
+    unsupported = {"salary": salary, "companies": companies, "location": location, "industry": industry,
+                   "job_function": job_function, "job_titles": job_titles, "benefits": benefits,
+                   "commitments": commitments, "in_your_network": in_your_network,
+                   "fair_chance_employer": fair_chance_employer,
+                   # All three types means "no filter"; exactly two can't be expressed.
+                   "on_site (only one workplace type can be set)": len(on_site) == 2}
+    return [name for name, value in unsupported.items() if value]
 
 
 def recommended_filter_wait(gap: int) -> int:
@@ -299,6 +325,17 @@ def apply_filters() -> None:
     '''
     Function to apply job search filters
     '''
+    global pause_after_filters
+    if "/jobs/search-results" in driver.current_url:
+        # React AI-search page: the filters already ride in search_url(). Clicking filter
+        # names as page text here hits job badges instead ("✓ Full-time" opened a
+        # "Preferences match" dialog that hung the run), so nothing is clicked.
+        missing = filters_missing_from_url()
+        if missing: print_lg(f"Not applied on LinkedIn's new search page (no URL parameter for them): {', '.join(missing)}")
+        dismiss_open_dialogs()
+        if pause_after_filters and "Turn off Pause after search" == pyautogui.confirm("These are your configured search results and filter. It is safe to change them while this dialog is open, any changes later could result in errors and skipping this search run.", "Please check your results", ["Turn off Pause after search", "Look's good, Continue"]):
+            pause_after_filters = False
+        return
     set_search_location()
 
     try:
@@ -368,7 +405,6 @@ def apply_filters() -> None:
         # fails with "Other element would receive the click".
         dismiss_open_dialogs()
 
-        global pause_after_filters
         if pause_after_filters and "Turn off Pause after search" == pyautogui.confirm("These are your configured search results and filter. It is safe to change them while this dialog is open, any changes later could result in errors and skipping this search run.", "Please check your results", ["Turn off Pause after search", "Look's good, Continue"]):
             pause_after_filters = False
 
