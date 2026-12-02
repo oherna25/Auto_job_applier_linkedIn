@@ -1161,3 +1161,100 @@ def test_job_outside_your_locations_is_skipped_before_it_is_opened(bot, monkeypa
     if skipped and locations == ["Chicago"] and "Schaumburg" in card_location:
         assert logged[0].startswith('Skipping "Service Desk Analyst | Insight Global": in Schaumburg, IL, '
                                     'not one of your locations (Chicago).')
+
+
+# ------- AA: LinkedIn's daily Easy Apply limit is read from its visible text -------
+@pytest.fixture
+def limit_env(bot, monkeypatch):
+    '''No limit reached yet, log lines captured, no real waiting.'''
+    printed = []
+    monkeypatch.setattr(bot, "dailyEasyApplyLimitReached", False)
+    monkeypatch.setattr(bot, "print_lg", lambda *a, **k: printed.append(" ".join(map(str, a))))
+    monkeypatch.setattr(bot, "sleep", lambda *_: None, raising=False)
+    monkeypatch.setattr(bot, "get_jobs_top_card", lambda: None)
+    monkeypatch.setattr(bot, "driver", _EmptyDriver())
+    return printed
+
+
+def test_daily_limit_in_the_details_pane_is_noticed_and_logged(bot, monkeypatch, limit_env):
+    pane = _Node("Service Desk Analyst\nInsight Global\n"
+                 "You\u2019ve reached today\u2019s Easy Apply limit. Great effort applying today.\nSave")
+    monkeypatch.setattr(bot, "get_jobs_top_card", lambda: pane)
+
+    assert bot.check_daily_limit("on the job's details pane") is True
+    assert bot.dailyEasyApplyLimitReached is True
+    assert limit_env == ["LinkedIn says the daily Easy Apply limit is reached (on the job's details pane): "
+                         "\"You\u2019ve reached today\u2019s Easy Apply limit. Great effort applying today.\""]
+
+
+def test_daily_limit_in_the_easy_apply_dialog_is_noticed(bot, monkeypatch, limit_env):
+    dialog = _Node("Apply to Insight Global\n"
+                   "We limit daily submissions to help ensure each application gets the right attention.\n"
+                   "Save this job and continue applying tomorrow.")
+    monkeypatch.setattr(bot, "driver", _FragmentDriver([("//dialog[@open]", [dialog])]))
+
+    assert bot.check_daily_limit("after clicking Easy Apply") is True
+    assert bot.dailyEasyApplyLimitReached is True
+
+
+def test_no_limit_message_changes_nothing(bot, monkeypatch, limit_env):
+    '''Words like "daily" and "limit" in a description or form are not the message.'''
+    pane = _Node("About the job\nMonitor daily submissions and keep tickets under the SLA limit.")
+    form = _Node("Apply to Insight Global\nContact info\nNext")
+    monkeypatch.setattr(bot, "get_jobs_top_card", lambda: pane)
+    monkeypatch.setattr(bot, "driver", _FragmentDriver([("//dialog[@open]", [form])]))
+
+    assert bot.check_daily_limit("on the job's details pane") is False
+    assert bot.dailyEasyApplyLimitReached is False
+    assert limit_env == []
+
+
+@pytest.mark.parametrize("text, hit", [
+    ("You have exceeded the daily application limit.", True),          # classic inline message
+    ("YOU\u2019VE  REACHED TODAY\u2019S\nEASY APPLY LIMIT", True),     # case, spacing, curly quote
+    ("We limit daily submissions to help ensure...", True),
+    ("Easy Apply limit", False),
+    ("You've reached today's Easy Apply limits page", False),          # whole phrase only
+    ("", False),
+])
+def test_limit_phrases_match_whole_phrases_only(bot, text, hit):
+    assert bot.mentions_daily_limit(text) is hit
+
+
+def test_limit_message_after_submit_means_not_applied(bot, monkeypatch, limit_env):
+    refused = _Node("You've reached today's Easy Apply limit.")
+    monkeypatch.setattr(bot, "driver", _FragmentDriver([("//dialog[@open]", [refused])]))
+
+    assert bot.wait_for_daily_limit_after_submit(timeout=0.1) is True
+    assert bot.application_sent_confirmation() is None
+    assert bot.dailyEasyApplyLimitReached is True
+
+
+def test_application_sent_after_submit_is_not_a_limit(bot, monkeypatch, limit_env):
+    sent = _Node("Your application was sent to Insight Global")
+    monkeypatch.setattr(bot, "driver", _FragmentDriver([("//dialog[@open]", [sent])]))
+
+    assert bot.wait_for_daily_limit_after_submit(timeout=5) is False
+    assert bot.dailyEasyApplyLimitReached is False
+
+
+def test_non_easy_apply_path_reads_the_limit_by_text_not_the_classic_class(bot, monkeypatch, limit_env):
+    monkeypatch.setattr(bot, "easy_apply_only", True)
+    monkeypatch.setattr(bot, "skip_count", 0)
+    monkeypatch.setattr(bot, "log_apply_controls", lambda: None)
+    pane = _Node("Insight Global\nYou've reached today's Easy Apply limit.")
+    monkeypatch.setattr(bot, "get_jobs_top_card", lambda: pane)
+
+    skip, *_ = bot.external_apply(None, "1", "link", "resume", None, "Easy Applied", "shot")
+
+    assert skip is True
+    assert bot.dailyEasyApplyLimitReached is True
+
+
+def test_apply_loop_checks_for_the_limit_before_the_click_and_after_submit(bot):
+    import inspect
+    src = inspect.getsource(bot.apply_to_jobs)
+    assert src.index('check_daily_limit("on the job\'s details pane")') < src.index("for how, xpath in easy_apply_locators:")
+    assert 'check_daily_limit("after clicking Easy Apply")' in src
+    assert "wait_for_daily_limit_after_submit()" in src
+    assert "except DailyLimitReached" in src

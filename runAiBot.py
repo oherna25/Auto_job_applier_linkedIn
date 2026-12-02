@@ -103,6 +103,15 @@ class UnansweredQuestions(Exception):
     skipped, not failed - there is nothing broken to retry, the user has to add answers.
     '''
 
+
+class DailyLimitReached(Exception):
+    '''
+    Raised when LinkedIn answers Submit with its daily Easy Apply limit message instead of
+    sending the application. The job was not applied to and the run ends.
+    '''
+
+DAILY_LIMIT_BANNER = "\n###############  Daily application limit for Easy Apply is reached!  ###############\n"
+
 tabs_count = 1
 easy_applied_count = 0
 external_jobs_count = 0
@@ -2305,11 +2314,9 @@ def external_apply(pagination_element: WebElement, job_id: str, job_link: str, r
     '''
     Function to open new tab and save external job application links
     '''
-    global tabs_count, dailyEasyApplyLimitReached, skip_count
+    global tabs_count, skip_count
     if easy_apply_only:
-        try:
-            if "exceeded the daily application limit" in driver.find_element(By.CLASS_NAME, "artdeco-inline-feedback__message").text: dailyEasyApplyLimitReached = True
-        except: pass
+        if check_daily_limit("instead of an Easy Apply button"): return True, application_link, tabs_count
         print_lg("Not an Easy Apply job (easy_apply_only is on), skipping it.")
         log_apply_controls()
         # Always a skip. It used to fall through to the external-apply click whenever no
@@ -2661,6 +2668,90 @@ def close_application_confirmation(timeout: float = 6.0) -> bool:
     return application_sent_confirmation() is None
 
 
+# What LinkedIn shows once it refuses more Easy Apply submissions for the day. The first is
+# the classic UI's inline message. The other two are the 2026 wording as users report it
+# ("You've reached today's Easy Apply limit. ... We limit daily submissions to help ensure
+# each application gets the right attention."); LinkedIn's help page (answer a8068422) gives
+# no on-screen text, and no capture of it exists yet. Whole phrases only: a wrong stop ends
+# the run, so a loose match on "limit" is worse than missing the message.
+DAILY_LIMIT_PHRASES = (
+    "exceeded the daily application limit",
+    "reached today's easy apply limit",
+    "we limit daily submissions",
+)
+_DAILY_LIMIT_RE = re.compile(r"\b(?:" + "|".join(re.escape(phrase) for phrase in DAILY_LIMIT_PHRASES) + r")\b")
+
+# Where the message can sit besides the job's details pane: the Easy Apply dialog (or a
+# dialog of its own after the click), a toast, and the classic inline feedback line.
+DAILY_LIMIT_XPATHS = (
+    "//dialog[@open]",
+    "//*[@data-testid='dialog' and @open]",
+    "//*[@role='dialog']",
+    "//*[contains(@class,'artdeco-modal')]",
+    "//*[contains(@class,'jobs-easy-apply-modal')]",
+    "//*[@role='alert']",
+    "//*[contains(@class,'artdeco-inline-feedback__message')]",
+)
+
+
+def mentions_daily_limit(text: str) -> bool:
+    '''True when `text` carries one of `DAILY_LIMIT_PHRASES`, ignoring case, spacing and curly quotes.'''
+    normalized = " ".join((text or "").replace("’", "'").lower().split())
+    return bool(_DAILY_LIMIT_RE.search(normalized))
+
+
+def daily_limit_message() -> str | None:
+    '''Return LinkedIn's visible daily Easy Apply limit message, or None when none is on screen.'''
+    places: list[WebElement] = []
+    top_card = get_jobs_top_card()
+    if top_card is not None:
+        places.append(top_card)
+    for xpath in DAILY_LIMIT_XPATHS:
+        try:
+            places.extend(driver.find_elements(By.XPATH, xpath))
+        except Exception:
+            continue
+    for place in places:
+        try:
+            if not place.is_displayed():
+                continue
+            text = place.text or ""
+        except Exception:
+            continue
+        if mentions_daily_limit(text):
+            lines = [line.strip() for line in text.splitlines() if mentions_daily_limit(line)]
+            return lines[0] if lines else " ".join(text.split())
+    return None
+
+
+def check_daily_limit(where: str) -> bool:
+    '''
+    Set `dailyEasyApplyLimitReached` when LinkedIn's daily-limit message is on screen and
+    say so. No message, no change: the run never stops on a guess.
+    '''
+    global dailyEasyApplyLimitReached
+    message = daily_limit_message()
+    if message is None:
+        return False
+    dailyEasyApplyLimitReached = True
+    print_lg(f'LinkedIn says the daily Easy Apply limit is reached ({where}): "{message}"')
+    return True
+
+
+def wait_for_daily_limit_after_submit(timeout: float = 4.0) -> bool:
+    '''
+    After Submit, wait for LinkedIn's answer: True when it is the daily-limit message, False
+    as soon as the "application sent" sheet shows instead, or when neither shows in time.
+    '''
+    deadline = time.time() + timeout
+    while True:
+        if check_daily_limit("after Submit"):
+            return True
+        if application_sent_confirmation() is not None or time.time() >= deadline:
+            return False
+        sleep(0.25)
+
+
 def questions_are_stalled(previous_blocked: set | None) -> bool:
     '''
     Called after a pass of `answer_questions`: True when that pass answered nothing new and
@@ -2838,6 +2929,11 @@ def apply_to_jobs(search_terms: list[str]) -> None:
                     # The React search page can leave its filter sheet open as a native
                     # <dialog>, which covers the apply button; look for the button inside the
                     # job top card / open sheet first and recover from an intercepted click.
+                    # LinkedIn's daily-limit message can stand where the Easy Apply button
+                    # would be; nothing on this job (or any after it) can be applied to today.
+                    if check_daily_limit("on the job's details pane"):
+                        print_lg(DAILY_LIMIT_BANNER)
+                        return
                     is_easy_apply = False
                     easy_apply_button_seen = False
                     apply_top_card = get_jobs_top_card()
@@ -2886,6 +2982,13 @@ def apply_to_jobs(search_terms: list[str]) -> None:
                             # Dismiss whatever popped up and let the next strategy try.
                             try: actions.send_keys(Keys.ESCAPE).perform()
                             except: pass
+                    # The click can open the limit message instead of the form, in a dialog
+                    # of its own or inside the Easy Apply sheet.
+                    if (is_easy_apply or easy_apply_button_seen) and check_daily_limit("after clicking Easy Apply"):
+                        if easy_apply_modal_is_open(): discard_job()
+                        dismiss_open_dialogs()
+                        print_lg(DAILY_LIMIT_BANNER)
+                        return
                     if not is_easy_apply and easy_apply_button_seen:
                         # The control we found is an Easy Apply button, but the flow never
                         # opened. Falling through to external_apply would click it again and
@@ -2904,6 +3007,7 @@ def apply_to_jobs(search_terms: list[str]) -> None:
                             # `jobs-easy-apply-modal`, so bind the same dialog the detection
                             # just found and scope every step/Review/Submit lookup to it.
                             modal = None
+                            daily_limit_hit = False
                             try:
                                 errored = ""
                                 modal = find_easy_apply_modal(5)
@@ -2985,12 +3089,17 @@ def apply_to_jobs(search_terms: list[str]) -> None:
                                     discard_reason = "Easy Apply modal did not open"
                                 if not discard_reason:
                                     follow_company(modal)
-                                    if wait_xp_click(modal, submit_button_xpath, 2, scrollTop=True): 
-                                        date_applied = datetime.now()
-                                        # Close "Your application was sent to <company>" before
-                                        # moving on; an open sheet intercepts the next job's clicks.
-                                        if not close_application_confirmation():
-                                            logger.warning("Submitted the application, but its confirmation dialog could not be closed.")
+                                    if wait_xp_click(modal, submit_button_xpath, 2, scrollTop=True):
+                                        if wait_for_daily_limit_after_submit() and application_sent_confirmation() is None:
+                                            # LinkedIn answered Submit with its limit message, not
+                                            # "application sent": this job was not applied to.
+                                            daily_limit_hit = True
+                                        else:
+                                            date_applied = datetime.now()
+                                            # Close "Your application was sent to <company>" before
+                                            # moving on; an open sheet intercepts the next job's clicks.
+                                            if not close_application_confirmation():
+                                                logger.warning("Submitted the application, but its confirmation dialog could not be closed.")
                                     elif errored != "stuck" and cur_pause_before_submit and "Yes" in pyautogui.confirm("You submitted the application, didn't you 😒?", "Failed to find Submit Application!", ["Yes", "No"]):
                                         date_applied = datetime.now()
                                         close_application_confirmation()
@@ -3002,6 +3111,14 @@ def apply_to_jobs(search_terms: list[str]) -> None:
                             # Outside the finally, so this only runs when no real exception is
                             # already on its way up - it can't destroy the genuine cause any more.
                             if discard_reason: raise Exception(discard_reason)
+                            if daily_limit_hit: raise DailyLimitReached(f'LinkedIn refused to submit "{title} | {company}" (Job ID: {job_id}): the daily Easy Apply limit is reached. It was not applied to.')
+
+                        except DailyLimitReached as e:
+                            print_lg(str(e))
+                            discard_job()
+                            dismiss_open_dialogs()
+                            print_lg(DAILY_LIMIT_BANNER)
+                            return
 
                         except StoppedBeforeSubmit as e:
                             # Not a failure: the dry run did what it was asked. Counting it as
@@ -3030,7 +3147,7 @@ def apply_to_jobs(search_terms: list[str]) -> None:
                         # Case 2: Apply externally
                         skip, application_link, tabs_count = external_apply(pagination_element, job_id, job_link, resume, date_listed, application_link, screenshot_name)
                         if dailyEasyApplyLimitReached:
-                            print_lg("\n###############  Daily application limit for Easy Apply is reached!  ###############\n")
+                            print_lg(DAILY_LIMIT_BANNER)
                             return
                         if skip: continue
 
@@ -3042,6 +3159,10 @@ def apply_to_jobs(search_terms: list[str]) -> None:
                     if application_link == "Easy Applied": easy_applied_count += 1
                     else:   external_jobs_count += 1
                     applied_jobs.add(job_id)
+                    # Sent, and LinkedIn said in the same breath that it was the last one today.
+                    if dailyEasyApplyLimitReached:
+                        print_lg(DAILY_LIMIT_BANNER)
+                        return
 
 
 
