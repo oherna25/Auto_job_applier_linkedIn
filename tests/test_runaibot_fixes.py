@@ -1042,3 +1042,21 @@ def test_workplace_filter_is_sent_only_for_a_single_type(bot, monkeypatch, workp
 
     assert parse_qs(urlsplit(bot.search_url("x")).query).get("f_WT") == f_wt
     assert bool(bot.filters_missing_from_url()) is reported
+
+
+# ------- X: a logged-out session is detected on the React login page -------
+@pytest.mark.parametrize("url, logged_in", [
+    ("https://www.linkedin.com/feed/?trk=x", True),
+    ("https://www.linkedin.com/login", False),                       # no redirect: no session
+    ("https://www.linkedin.com/uas/login?session_redirect=x", False),
+    ("https://www.linkedin.com/checkpoint/challenge/abc", False),     # security check
+    ("https://www.linkedin.com/authwall?trk=x", False),
+])
+def test_login_check_reads_the_url_before_guessing(bot, monkeypatch, url, logged_in):
+    '''Live 2026-12-01: logged out on the React login page, the bot "assumed" it was logged in.'''
+    monkeypatch.setattr(bot, "driver", types.SimpleNamespace(current_url=url))
+    monkeypatch.setattr(bot, "print_lg", lambda *a, **k: None)
+    monkeypatch.setattr(bot, "try_linkText", lambda *a, **k: False)   # the React page has no such links
+    monkeypatch.setattr(bot, "try_xp", lambda *a, **k: False)
+
+    assert bot.is_logged_in_LN() is logged_in

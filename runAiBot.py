@@ -186,7 +186,12 @@ def is_logged_in_LN() -> bool:
     * Returns: `True` if user is logged-in or `False` if not
     '''
     # The feed URL now carries query params (?trk=...), so match a prefix, not the whole URL.
-    if driver.current_url.startswith("https://www.linkedin.com/feed"): return True
+    url = driver.current_url
+    if url.startswith("https://www.linkedin.com/feed"): return True
+    # A signed-in browser that loads /login is redirected to the feed. Still being on a
+    # sign-in page means there is no session; the React login page has none of the links
+    # checked below, which made a logged-out run "assume" it was logged in.
+    if any(part in url for part in ("/login", "/uas/", "/checkpoint", "/authwall")): return False
     if try_linkText(driver, "Sign in"): return False
     # click=False: this is a check, it must not press Sign in as a side effect.
     if try_xp(driver, sign_in_button_xpath, False):  return False
