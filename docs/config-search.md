@@ -28,7 +28,7 @@ cannot be left empty.
 | `job_type` | multiple | `"Full-time"`, `"Part-time"`, `"Contract"`, `"Temporary"`, `"Volunteer"`, `"Internship"`, `"Other"` |
 | `on_site` | multiple | `"On-site"`, `"Remote"`, `"Hybrid"` |
 | `companies` | dynamic multiple | Company names, matched exactly including capitals, e.g. `["Google", "JPMorgan Chase & Co."]` |
-| `location` | dynamic multiple | |
+| `location` | dynamic multiple | Only apply to jobs in these places, e.g. `["Chicago", "Oak Brook"]`. Matched as whole words against the job's location, see below. `[]` allows any |
 | `industry` | dynamic multiple | |
 | `job_function` | dynamic multiple | |
 | `job_titles` | dynamic multiple | |
@@ -46,6 +46,8 @@ select takes anything — the entries do not have to match a fixed list.
 | `pause_after_filters` | `True` | Pause once the filters are applied so you can adjust the search and results by hand before the tool starts applying |
 
 ## Skipping irrelevant jobs
+
+**Only these locations.** On LinkedIn's new search page the location filter cannot be clicked, so the bot reads the location shown on each job card and skips a job when none of your `location` entries appears in it as a whole word. "Chicago" matches "Chicago, IL" and "Greater Chicago Area", but not "Chicagoland". A place is not a radius: suburbs such as Oak Brook or Schaumburg need their own entries. Remote jobs are always kept, and so are jobs whose location cannot be read. An empty list turns this off.
 
 **Minimum salary.** On LinkedIn's new search page the salary filter cannot be clicked, so the bot reads the pay shown on each job card and skips a job when the top of its range is under `salary`. Hourly pay counts as 2,080 hours a year. Jobs that show no pay are kept, and so are jobs whose pay cannot be real, such as "$30/yr - $34/yr" (hourly pay labelled as yearly).
 

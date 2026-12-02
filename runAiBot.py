@@ -312,7 +312,7 @@ def search_url(search_term: str) -> str:
 
 def filters_missing_from_url() -> list[str]:
     '''The configured filters search_url() cannot carry; the React page has nowhere to click them.'''
-    unsupported = {"companies": companies, "location": location, "industry": industry,
+    unsupported = {"companies": companies, "industry": industry,
                    "job_function": job_function, "job_titles": job_titles, "benefits": benefits,
                    "commitments": commitments, "in_your_network": in_your_network,
                    "fair_chance_employer": fair_chance_employer,
@@ -930,6 +930,11 @@ def get_job_main_details(job: WebElement, blacklisted_companies: set, rejected_j
     if pay is not None and pay[1] < floor:
         print_lg(f'Skipping "{title} | {company}": pays {pay[0]} (up to ${pay[1]:,} a year), '
                  f'under your {salary} minimum. Job ID: {job_id}')
+        skip = True
+    if (location and not skip and work_style.lower() != "remote" and work_location not in ("", "Unknown")
+            and find_bad_word(work_location, location) is None):
+        print_lg(f'Skipping "{title} | {company}": in {work_location}, not one of your locations '
+                 f'({", ".join(location)}). Job ID: {job_id}')
         skip = True
 
     if not skip:

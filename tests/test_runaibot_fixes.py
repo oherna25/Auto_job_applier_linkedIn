@@ -1126,3 +1126,38 @@ def test_job_under_the_minimum_salary_is_skipped_before_it_is_opened(bot, monkey
     assert bool(opened) is not skipped      # a skipped job costs no page load
     if skipped:
         assert any("up to $47,840 a year), under your $60,000+ minimum" in line for line in printed)
+
+
+# ------- Z: jobs outside the listed locations are skipped -------
+@pytest.mark.parametrize("locations, card_location, skipped", [
+    (["Chicago"], "Chicago, IL (Hybrid)", False),
+    (["Chicago"], "Greater Chicago Area (Hybrid)", False),
+    (["Chicago"], "Schaumburg, IL (On-site)", True),
+    (["Chicago"], "United States (Remote)", False),      # remote has no commute
+    (["Chicago", "Oak Brook"], "Oak Brook, IL (On-site)", False),
+    (["Brook"], "Oak Brook, IL (On-site)", False),       # whole word: "Brook" is a word of "Oak Brook"
+    (["Oak"], "Oak Park, IL (On-site)", False),
+    (["Oak Brook"], "Brook Park, OH (On-site)", True),   # not a whole-phrase match
+    (["Chicago"], "Chicagoland (On-site)", True),        # "Chicago" is not a whole word of "Chicagoland"
+    ([], "Schaumburg, IL (On-site)", False),             # no list, no filter
+])
+def test_job_outside_your_locations_is_skipped_before_it_is_opened(bot, monkeypatch, locations, card_location, skipped):
+    card = _PayCard("\n".join(["Service Desk Analyst", "Insight Global", card_location, "Easy Apply"]))
+    opened, printed = [], []
+    monkeypatch.setattr(bot, "location", locations)
+    monkeypatch.setattr(bot, "salary", "")
+    monkeypatch.setattr(bot, "driver", object())
+    monkeypatch.setattr(bot, "scroll_to_view", lambda *a, **k: None)
+    monkeypatch.setattr(bot, "open_job_details", lambda *a: opened.append(a))
+    monkeypatch.setattr(bot, "print_lg", lambda *a, **k: printed.append(" ".join(map(str, a))))
+    monkeypatch.setattr(bot, "buffer", lambda *a, **k: None)
+
+    *_, skip = bot.get_job_main_details(card, set(), set())
+
+    assert skip is skipped
+    assert bool(opened) is not skipped      # a skipped job costs no page load
+    logged = [line for line in printed if "not one of your locations" in line]
+    assert bool(logged) is skipped
+    if skipped and locations == ["Chicago"] and "Schaumburg" in card_location:
+        assert logged[0].startswith('Skipping "Service Desk Analyst | Insight Global": in Schaumburg, IL, '
+                                    'not one of your locations (Chicago).')

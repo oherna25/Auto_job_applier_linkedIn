@@ -215,6 +215,8 @@ SCHEMA = [
                options=["", "$40,000+", "$60,000+", "$80,000+", "$100,000+", "$120,000+", "$140,000+", "$160,000+", "$180,000+", "$200,000+"], advanced=True),
             _f("Search", "search", "companies", "Only these companies", "list",
                "Only apply at these companies, comma-separated. Names must match LinkedIn exactly (including capitals). Leave blank for all companies.", advanced=True),
+            _f("Search", "search", "location", "Only these locations", "list",
+               "Only apply to jobs in these places, comma-separated, matched as whole words against the job's location, e.g. Chicago, Oak Brook, Schaumburg. Remote jobs are always kept. Leave blank for all locations."),
             _f("Search", "search", "did_masters", "I have a master's degree", "bool",
                "If on, jobs mentioning 'master' are still considered when their required experience is within about 2 years of yours.", advanced=True),
             _f("Search", "search", "security_clearance", "I have a security clearance", "bool",
