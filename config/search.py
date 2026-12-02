@@ -50,6 +50,7 @@ This is below format: QUESTION = VALID_ANSWER
 
 sort_by = ""                       # "Most recent", "Most relevant" or ("" to not select) 
 date_posted = "Past week"         # "Any time", "Past month", "Past week", "Past 24 hours" or ("" to not select)
+# Minimum salary. On LinkedIn's new search page a job is skipped when the top of the pay on its card is under this (hourly = 2,080 h a year). Jobs showing no pay are kept.
 salary = ""                        # "$40,000+", "$60,000+", "$80,000+", "$100,000+", "$120,000+", "$140,000+", "$160,000+", "$180,000+", "$200,000+"
 
 easy_apply_only = True             # True or False, Note: True or False are case-sensitive

@@ -1060,3 +1060,69 @@ def test_login_check_reads_the_url_before_guessing(bot, monkeypatch, url, logged
     monkeypatch.setattr(bot, "try_xp", lambda *a, **k: False)
 
     assert bot.is_logged_in_LN() is logged_in
+
+
+# ------- Y: jobs whose posted pay is under the minimum salary are skipped -------
+@pytest.mark.parametrize("lines, expected", [
+    (["Technical Analyst, ServiceNow CMDB / ITSM", "Northwestern Medicine", "Chicago, IL (Hybrid)",
+      "$39.27/hr - $51.04/hr", "22 company alumni work here", "Easy Apply"], ("$39.27/hr - $51.04/hr", 106163)),
+    (["Service Desk Analyst", "Insight Global", "$20/hr - $23/hr", "4 benefits"], ("$20/hr - $23/hr", 47840)),
+    (["IT Support Engineer", "Phillip Capital Inc.", "$65K/yr - $80K/yr", "6 benefits"], ("$65K/yr - $80K/yr", 80000)),
+    (["Desktop Support Specialist", "GTN Solutions", "$27/hr"], ("$27/hr", 56160)),
+    (["ERP Support Analyst", "Talently", "$95K/yr - $105K/yr"], ("$95K/yr - $105K/yr", 105000)),
+    (["$4,000/mo \u2013 $5,000/mo"], ("$4,000/mo \u2013 $5,000/mo", 60000)),
+    (["Help Desk", "Acme", "Chicago, IL (On-site)", "Easy Apply"], None),
+    (["Help Desk", "Acme", "$5K sign-on bonus"], None),
+    (["Help Desk", "Acme", "\u20ac50K/yr"], None),
+    (["Help Desk", "Acme", "$30/yr - $34/yr"], None),            # live: hourly pay labelled yearly
+    (["Help Desk", "Acme", "$24.04/yr - $31.25/yr"], None),
+])
+def test_card_pay_reads_the_top_of_the_posted_pay(bot, lines, expected):
+    assert bot.card_pay(lines) == expected
+
+
+@pytest.mark.parametrize("setting, floor", [("$60,000+", 60000), ("$100,000+", 100000), ("", None)])
+def test_salary_floor_is_the_digits_of_the_setting(bot, monkeypatch, setting, floor):
+    monkeypatch.setattr(bot, "salary", setting)
+    assert bot.salary_floor() == floor
+
+
+class _PayCard:
+    def __init__(self, text):
+        self.text = text
+        self.tag_name = "div"
+
+    def get_attribute(self, name):
+        return "job-card-component-ref-42" if name == "componentkey" else None
+
+    def find_elements(self, by, locator):
+        return []
+
+    def is_displayed(self):
+        return True
+
+
+@pytest.mark.parametrize("salary, pay_line, skipped", [
+    ("$60,000+", "$20/hr - $23/hr", True),      # tops out at $47,840
+    ("$60,000+", "$65K/yr - $80K/yr", False),
+    ("$60,000+", "$25/hr - $35/hr", False),     # the top ($72,800) reaches the minimum
+    ("$60,000+", None, False),                  # unknown pay is not low pay
+    ("", "$20/hr - $23/hr", False),             # no minimum set
+])
+def test_job_under_the_minimum_salary_is_skipped_before_it_is_opened(bot, monkeypatch, salary, pay_line, skipped):
+    card = _PayCard("\n".join(["Service Desk Analyst", "Insight Global", "Chicago, IL (On-site)"]
+                              + ([pay_line] if pay_line else []) + ["Easy Apply"]))
+    opened, printed = [], []
+    monkeypatch.setattr(bot, "salary", salary)
+    monkeypatch.setattr(bot, "driver", object())
+    monkeypatch.setattr(bot, "scroll_to_view", lambda *a, **k: None)
+    monkeypatch.setattr(bot, "open_job_details", lambda *a: opened.append(a))
+    monkeypatch.setattr(bot, "print_lg", lambda *a, **k: printed.append(" ".join(map(str, a))))
+    monkeypatch.setattr(bot, "buffer", lambda *a, **k: None)
+
+    *_, skip = bot.get_job_main_details(card, set(), set())
+
+    assert skip is skipped
+    assert bool(opened) is not skipped      # a skipped job costs no page load
+    if skipped:
+        assert any("up to $47,840 a year), under your $60,000+ minimum" in line for line in printed)

@@ -312,7 +312,7 @@ def search_url(search_term: str) -> str:
 
 def filters_missing_from_url() -> list[str]:
     '''The configured filters search_url() cannot carry; the React page has nowhere to click them.'''
-    unsupported = {"salary": salary, "companies": companies, "location": location, "industry": industry,
+    unsupported = {"companies": companies, "location": location, "industry": industry,
                    "job_function": job_function, "job_titles": job_titles, "benefits": benefits,
                    "commitments": commitments, "in_your_network": in_your_network,
                    "fair_chance_employer": fair_chance_employer,
@@ -702,6 +702,37 @@ def _job_card_lines(job: WebElement) -> list[str]:
     return [line for line in lines if not _JOB_CARD_NOISE.match(line)]
 
 
+PAY_PERIODS_PER_YEAR = {"yr": 1, "mo": 12, "wk": 52, "day": 260, "hr": 2080}   # 2080 = 40 h x 52 weeks
+MIN_PLAUSIBLE_YEARLY_PAY = 1000
+_PAY_AMOUNT = r'\$(\d[\d,]*(?:\.\d+)?)(K?)/(yr|mo|wk|day|hr)'
+_CARD_PAY = re.compile(rf'{_PAY_AMOUNT}(?:\s*[-–]\s*{_PAY_AMOUNT})?', re.IGNORECASE)
+
+
+def card_pay(lines: list[str]) -> tuple[str, int] | None:
+    '''
+    The pay line of a card, e.g. "$39.27/hr - $51.04/hr", with the yearly value of the TOP of
+    its range. Only a line that is entirely a "$" amount or range counts, so "$5K sign-on
+    bonus" does not. None when the card shows no such line.
+    '''
+    for line in lines:
+        match = _CARD_PAY.fullmatch(line.strip())
+        if not match:
+            continue
+        groups = match.groups()
+        amount, thousands, period = groups[3:] if groups[3] else groups[:3]   # the top of the range, or the only amount
+        yearly = float(amount.replace(",", "")) * (1000 if thousands else 1) * PAY_PERIODS_PER_YEAR[period.lower()]
+        # Live cards show "$30/yr - $34/yr": hourly pay mislabelled as yearly. No job pays
+        # that, so the line is unreadable, not low: report no pay rather than skip the job.
+        return (line, round(yearly)) if yearly >= MIN_PLAUSIBLE_YEARLY_PAY else None
+    return None
+
+
+def salary_floor() -> int | None:
+    '''The minimum yearly pay from the `salary` setting ("$60,000+" -> 60000); None when it is blank.'''
+    digits = re.sub(r'\D', '', str(salary))
+    return int(digits) if digits else None
+
+
 def _card_details_from_lines(lines: list[str], title: str) -> tuple[str, str, str]:
     '''
     New React cards have no semantic company/location elements, so parse their text
@@ -880,6 +911,12 @@ def get_job_main_details(job: WebElement, blacklisted_companies: set, rejected_j
     if _job_card_is_applied(job):
         skip = True
         print_lg(f'Already applied to "{title} | {company}" job. Job ID: {job_id}!')
+    floor = salary_floor()
+    pay = card_pay(card_lines) if floor is not None and not skip else None
+    if pay is not None and pay[1] < floor:
+        print_lg(f'Skipping "{title} | {company}": pays {pay[0]} (up to ${pay[1]:,} a year), '
+                 f'under your {salary} minimum. Job ID: {job_id}')
+        skip = True
 
     if not skip:
         try:

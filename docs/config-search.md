@@ -22,7 +22,7 @@ cannot be left empty.
 |---|---|---|
 | `sort_by` | single | `"Most recent"`, `"Most relevant"`, or `""` |
 | `date_posted` | single | `"Any time"`, `"Past month"`, `"Past week"`, `"Past 24 hours"`, or `""` |
-| `salary` | single | `"$40,000+"` through `"$200,000+"` in $20,000 steps, or `""` |
+| `salary` | single | `"$40,000+"` through `"$200,000+"` in $20,000 steps, or `""`. On LinkedIn's new search page it is checked against each job's pay, see below |
 | `easy_apply_only` | bool | `True` or `False` |
 | `experience_level` | multiple | `"Internship"`, `"Entry level"`, `"Associate"`, `"Mid-Senior level"`, `"Director"`, `"Executive"` |
 | `job_type` | multiple | `"Full-time"`, `"Part-time"`, `"Contract"`, `"Temporary"`, `"Volunteer"`, `"Internship"`, `"Other"` |
@@ -46,6 +46,8 @@ select takes anything — the entries do not have to match a fixed list.
 | `pause_after_filters` | `True` | Pause once the filters are applied so you can adjust the search and results by hand before the tool starts applying |
 
 ## Skipping irrelevant jobs
+
+**Minimum salary.** On LinkedIn's new search page the salary filter cannot be clicked, so the bot reads the pay shown on each job card and skips a job when the top of its range is under `salary`. Hourly pay counts as 2,080 hours a year. Jobs that show no pay are kept, and so are jobs whose pay cannot be real, such as "$30/yr - $34/yr" (hourly pay labelled as yearly).
 
 | Setting | What it does |
 |---|---|
