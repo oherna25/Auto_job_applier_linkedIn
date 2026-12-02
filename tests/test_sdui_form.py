@@ -315,3 +315,38 @@ def test_validator_accepts_a_well_formed_screening_table(monkeypatch):
     from modules import validator
     monkeypatch.setattr(validator, "screening_answers", {"18 years of age": "Yes"}, raising=False)
     validator.validate_questions()
+
+
+def test_a_yes_no_screening_answer_is_never_typed_into_a_text_box(bot, run, monkeypatch):
+    '''Live 2026-12-01: "commute" in a ZIP question's explanation typed "Yes" as the ZIP code.'''
+    monkeypatch.setattr(bot, "screening_answers", {"commute": "Yes"})
+    monkeypatch.setattr(bot, "zipcode", "60601")
+    field, box = text_field("What ZIP code do you currently reside in? We use this to match you "
+                            "with jobs in your area and minimize commute time.")
+
+    _, typed, _ = run(field)
+
+    assert (box, "60601") in typed
+    assert all(text != "Yes" for _, text in typed)
+
+
+def test_a_yes_no_screening_answer_still_answers_a_radio(bot, run, monkeypatch):
+    monkeypatch.setattr(bot, "screening_answers", {"commute": "Yes"})
+    field, opts = radio_field("Are you willing to commute to Chicago?", ["Yes", "No"])
+
+    run(field)
+
+    assert opts["Yes"][1].clicks == 1
+
+
+@pytest.mark.parametrize("question", [
+    "Do you have authorization to work in the United States?",
+    "Are you eligible to work in the United States?",
+])
+def test_authorization_wordings_get_the_configured_answer(bot, run, monkeypatch, question):
+    monkeypatch.setattr(bot, "screening_answers", {})
+    field, opts = radio_field(question, ["Yes", "No"])
+
+    run(field)
+
+    assert opts["Yes"][1].clicks == 1 and opts["No"][1].clicks == 0

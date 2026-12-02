@@ -931,7 +931,8 @@ visa_terms = ['sponsor', 'sponsors', 'sponsorship', 'visa', 'visas', 'work permi
 # applicant was not authorized to work.
 authorization_terms = ['employment eligibility', 'legally authorized', 'legally authorised',
                        'authorized to work', 'authorised to work', 'work authorization',
-                       'work authorisation', 'right to work']
+                       'work authorisation', 'right to work', 'authorization to work',
+                       'authorisation to work', 'eligible to work']
 citizenship_terms = ['citizen', 'citizens', 'citizenship']
 
 # Answer -> dropdown option mapping (see the NoSuchElementException fallback in
@@ -1761,6 +1762,9 @@ def configured_answer(kind: FieldKind, label: str, work_location: str) -> str | 
     # The user's own table first: an explicit answer beats every built-in heuristic.
     for phrase, screening in screening_answers.items():
         if find_bad_word(label, [phrase]):
+            # A Yes/No answer belongs to a Yes/No question. Typed into a text box it is wrong
+            # data: "commute" in a ZIP question's explanation put "Yes" in the ZIP field.
+            if kind in ("text", "textarea") and screening.strip().lower() in ("yes", "no"): continue
             return screening
     answer = None
     if kind == "select":
