@@ -147,6 +147,31 @@ def test_get_job_main_details_reads_a_react_card(bot, monkeypatch):
     assert opened == [("4481055232", None)]     # React cards open by URL, not click
 
 
+@pytest.mark.parametrize("first_line", [
+    "Service Desk Analyst II  (Verified job)",
+    "Selected, Service Desk Analyst II",           # the card open when the page loads
+])
+def test_card_is_read_past_its_repeated_title(bot, monkeypatch, first_line):
+    '''Live card text: screen-reader text repeats the title, which shifted every field by one
+    and recorded "Cortavo" as the location (and broke the location filter).'''
+    card = FakeCard(
+        {"componentkey": "job-card-component-ref-4485874153"},
+        text=(f"{first_line}\n"
+              "Service Desk Analyst II\n"
+              "Cortavo\n"
+              "Elmhurst, IL (Hybrid)\n"
+              "Easy Apply"),
+    )
+    monkeypatch.setattr(bot, "driver", object())
+    monkeypatch.setattr(bot, "scroll_to_view", lambda *a, **k: None)
+    monkeypatch.setattr(bot, "open_job_details", lambda *a: None)
+    monkeypatch.setattr(bot, "print_lg", lambda *a, **k: None)
+
+    _, title, company, location, style, _ = bot.get_job_main_details(card, set(), set())
+
+    assert (title, company, location, style) == ("Service Desk Analyst II", "Cortavo", "Elmhurst, IL", "Hybrid")
+
+
 def test_company_and_location_on_one_line_are_split(bot):
     company, location, _ = bot._card_details_from_lines(
         ["Backend Engineer", "Acme · Berlin, Germany (Remote)"], "Backend Engineer")

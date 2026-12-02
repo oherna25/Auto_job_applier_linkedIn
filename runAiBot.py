@@ -733,14 +733,28 @@ def salary_floor() -> int | None:
     return int(digits) if digits else None
 
 
+_TITLE_SCREEN_READER_TEXT = re.compile(r'^Selected,\s*|(?:\s*\(Verified job\)|\s+with verification)$', re.IGNORECASE)
+
+
+def _plain_title(text: str) -> str:
+    '''
+    A card title without LinkedIn's screen-reader text, which .text includes: the
+    verified badge ("... (Verified job)", "... with verification") and the selected
+    card's "Selected, " prefix.
+    '''
+    return _TITLE_SCREEN_READER_TEXT.sub("", text.split("\n")[0]).strip()
+
+
 def _card_details_from_lines(lines: list[str], title: str) -> tuple[str, str, str]:
     '''
     New React cards have no semantic company/location elements, so parse their text
     lines. LinkedIn's order is title, company, location (which may also be
-    "Company · Location"). Returns (company, location, work_style).
+    "Company · Location"). A verified job repeats the title ("X (Verified job)", then "X"),
+    and both copies must go, or the title is read as the company and the company as the
+    location. Returns (company, location, work_style).
     '''
     rest = list(lines)
-    while rest and rest[0] == title:
+    while rest and _plain_title(rest[0]) == title:
         rest.pop(0)
     company, location, work_style = "Unknown", "Unknown", "Unknown"
     if not rest:
@@ -883,7 +897,7 @@ def get_job_main_details(job: WebElement, blacklisted_companies: set, rejected_j
         title = title_element.get_attribute('aria-label') or title_element.text or ""
     else:
         title = card_lines[0] if card_lines else "Unknown"
-    title = title.split("\n")[0].removesuffix(" with verification").strip() or "Unknown"
+    title = _plain_title(title) or "Unknown"
 
     line_company, line_location, line_work_style = _card_details_from_lines(card_lines, title)
 
