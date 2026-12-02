@@ -3043,7 +3043,9 @@ def run(total_runs: int) -> int:
 linkedIn_tab = False
 
 def main() -> None:
-    pyautogui.alert("Please consider sponsoring this project at:\n\nhttps://github.com/sponsors/GodsScion\n\n", "Support the project", "Okay")
+    # A log line, not a blocking pop-up: the pop-up halted every run until clicked and could
+    # open behind the Chrome window, which made a fresh start look frozen.
+    print_lg("Please consider sponsoring this project at: https://github.com/sponsors/GodsScion")
     total_runs = 1
     try:
         global linkedIn_tab, tabs_count, useNewResume, aiClient
